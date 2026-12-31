@@ -1,20 +1,76 @@
-import { useState } from 'react';
-import { Bell, BellRing, Play } from 'lucide-react';
-import { LIVE_CHANNELS, type LiveChannel } from '../data/catalog';
+import { useMemo, useState } from 'react';
+import { Bell, BellRing, Play, Radio, RefreshCw, SlidersHorizontal } from 'lucide-react';
+import type { LiveChannel } from '../data/catalog';
+import { isLogoFailed, markLogoFailed } from '../services/m3uParser';
 
 interface LiveTvViewProps {
+  channels: LiveChannel[];
   initialChannelId?: string;
+  isSyncingPlaylists: boolean;
+  isSyncingEpg: boolean;
+  epgMatchedCount: number;
   onWatchLive: (channel: LiveChannel) => void;
+  onOpenSourcesSettings: () => void;
+  onRefreshSources: () => void;
 }
 
-const CATEGORIES = ['All Channels', 'News', 'Sports', 'Movies', 'Nature & 4K'] as const;
+const CATEGORIES = [
+  'All Channels',
+  'News',
+  'Sports',
+  'Kids',
+  'Movies',
+  'Documentaries',
+  'Entertainment',
+] as const;
 
-export function LiveTvView({ initialChannelId, onWatchLive }: LiveTvViewProps) {
+const PAGE_SIZE = 24;
+
+function ChannelBadge({ channel }: { channel: LiveChannel }) {
+  const [imgFailed, setImgFailed] = useState(isLogoFailed(channel.logo));
+
+  if (channel.logo && !imgFailed) {
+    return (
+      <span className="flex h-11 w-11 shrink-0 items-center justify-center overflow-hidden rounded-xl border border-outline bg-surface-container-high p-1">
+        <img
+          src={channel.logo}
+          alt=""
+          loading="lazy"
+          decoding="async"
+          referrerPolicy="no-referrer"
+          onError={() => {
+            markLogoFailed(channel.logo!);
+            setImgFailed(true);
+          }}
+          className="h-full w-full object-contain"
+        />
+      </span>
+    );
+  }
+
+  return (
+    <span className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl border border-outline bg-surface-container-high font-headline text-base font-bold text-primary">
+      {channel.code}
+    </span>
+  );
+}
+
+export function LiveTvView({
+  channels,
+  initialChannelId,
+  isSyncingPlaylists,
+  isSyncingEpg,
+  epgMatchedCount,
+  onWatchLive,
+  onOpenSourcesSettings,
+  onRefreshSources,
+}: LiveTvViewProps) {
   const [activeCategory, setActiveCategory] =
     useState<(typeof CATEGORIES)[number]>('All Channels');
   const [selectedChannelId, setSelectedChannelId] = useState<string>(
-    initialChannelId ?? LIVE_CHANNELS[0].id
+    initialChannelId ?? channels[0]?.id ?? 'breezy-news'
   );
+  const [visibleLimit, setVisibleLimit] = useState<number>(PAGE_SIZE);
   const [selectedShow, setSelectedShow] = useState<{
     channelId: string;
     title: string;
@@ -24,40 +80,70 @@ export function LiveTvView({ initialChannelId, onWatchLive }: LiveTvViewProps) {
   } | null>(null);
   const [remindedIds, setRemindedIds] = useState<string[]>([]);
 
-  const visibleChannels =
-    activeCategory === 'All Channels'
-      ? LIVE_CHANNELS
-      : LIVE_CHANNELS.filter((c) => c.category === activeCategory);
+  const visibleChannels = useMemo(() => {
+    if (activeCategory === 'All Channels') return channels;
+    return channels.filter((c) => {
+      if (activeCategory === 'Documentaries') {
+        return c.category === 'Documentaries' || c.category === 'Nature & 4K';
+      }
+      return c.category === activeCategory;
+    });
+  }, [activeCategory, channels]);
+
+  const renderedChannels = useMemo(
+    () => visibleChannels.slice(0, visibleLimit),
+    [visibleChannels, visibleLimit]
+  );
 
   const activeChannel =
-    LIVE_CHANNELS.find((c) => c.id === selectedChannelId) ?? visibleChannels[0] ?? LIVE_CHANNELS[0];
+    channels.find((c) => c.id === selectedChannelId) ?? visibleChannels[0] ?? channels[0];
 
   const previewTitle =
-    selectedShow && selectedShow.channelId === activeChannel.id
+    selectedShow && selectedShow.channelId === activeChannel?.id
       ? selectedShow.title
-      : activeChannel.currentShow;
+      : activeChannel?.currentShow ?? 'Live Broadcast';
   const previewTime =
-    selectedShow && selectedShow.channelId === activeChannel.id
+    selectedShow && selectedShow.channelId === activeChannel?.id
       ? selectedShow.time
-      : activeChannel.timeSlot;
+      : activeChannel?.timeSlot ?? 'Live Now';
   const previewDesc =
-    selectedShow && selectedShow.channelId === activeChannel.id
+    selectedShow && selectedShow.channelId === activeChannel?.id
       ? selectedShow.description
-      : activeChannel.description;
+      : activeChannel?.description ?? '';
   const previewProgress =
-    selectedShow && selectedShow.channelId === activeChannel.id
+    selectedShow && selectedShow.channelId === activeChannel?.id
       ? selectedShow.progress
-      : activeChannel.progress;
+      : activeChannel?.progress ?? 50;
 
-  const isReminded = remindedIds.includes(activeChannel.id);
+  const isReminded = activeChannel ? remindedIds.includes(activeChannel.id) : false;
 
   const toggleReminder = () => {
+    if (!activeChannel) return;
     setRemindedIds((prev) =>
       prev.includes(activeChannel.id)
         ? prev.filter((id) => id !== activeChannel.id)
         : [...prev, activeChannel.id]
     );
   };
+
+  if (!activeChannel) {
+    return (
+      <div className="flex flex-1 flex-col items-center justify-center gap-5 rounded-2xl border border-outline bg-surface-container p-10 text-center">
+        <Radio className="h-10 w-10 text-primary" aria-hidden="true" />
+        <h1 className="font-headline text-2xl font-bold text-on-surface">No Active Live Sources</h1>
+        <p className="max-w-md font-body text-base text-on-surface-variant">
+          Enable built-in playlists or add a custom M3U, Xtream Codes, or HDHomeRun feed in Sources.
+        </p>
+        <button
+          type="button"
+          onClick={onOpenSourcesSettings}
+          className="cursor-pointer rounded-full bg-primary px-7 py-3 font-body text-lg font-semibold text-on-primary shadow-xl focus:outline-none focus-visible:ring-4 focus-visible:ring-primary/50"
+        >
+          Manage Sources
+        </button>
+      </div>
+    );
+  }
 
   return (
     <div className="flex flex-1 min-w-0 flex-col gap-8">
@@ -126,6 +212,15 @@ export function LiveTvView({ initialChannelId, onWatchLive }: LiveTvViewProps) {
                 )}
                 <span>{isReminded ? 'Reminder Set' : 'Remind Next'}</span>
               </button>
+
+              <button
+                type="button"
+                onClick={onOpenSourcesSettings}
+                className="inline-flex cursor-pointer items-center justify-center gap-2 rounded-full border border-outline bg-surface-container-low px-5 py-3 font-label text-base font-semibold text-on-surface transition-colors hover:border-primary focus:outline-none focus-visible:ring-2 focus-visible:ring-primary whitespace-nowrap"
+              >
+                <SlidersHorizontal className="h-4 w-4 text-primary" aria-hidden="true" />
+                <span>Sources</span>
+              </button>
             </div>
           </div>
         </div>
@@ -138,11 +233,16 @@ export function LiveTvView({ initialChannelId, onWatchLive }: LiveTvViewProps) {
             referrerPolicy="no-referrer"
             className="h-full w-full object-cover"
           />
-          <div className="pointer-events-none absolute inset-0 bg-gradient-to-t from-black/50 via-transparent to-transparent" />
+          <div className="pointer-events-none absolute inset-0 bg-gradient-to-t from-black/55 via-transparent to-transparent" />
+          {activeChannel.sourceName && (
+            <span className="absolute right-4 bottom-4 rounded-md border border-outline bg-surface-container/90 px-3 py-1 font-label text-xs font-semibold text-primary backdrop-blur-md">
+              {activeChannel.sourceName}
+            </span>
+          )}
         </div>
       </section>
 
-      {/* 2. Category Filter Bar */}
+      {/* 2. Category Filter Bar + Sync Status */}
       <section
         aria-label="Channel Categories"
         className="flex flex-wrap items-center justify-between gap-4"
@@ -160,7 +260,10 @@ export function LiveTvView({ initialChannelId, onWatchLive }: LiveTvViewProps) {
                 type="button"
                 role="tab"
                 aria-selected={active}
-                onClick={() => setActiveCategory(category)}
+                onClick={() => {
+                  setActiveCategory(category);
+                  setVisibleLimit(PAGE_SIZE);
+                }}
                 className={`cursor-pointer rounded-full px-5 py-2 font-label text-base font-semibold transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-primary whitespace-nowrap ${
                   active
                     ? 'bg-primary text-on-primary'
@@ -172,22 +275,41 @@ export function LiveTvView({ initialChannelId, onWatchLive }: LiveTvViewProps) {
             );
           })}
         </div>
-        <span className="font-body text-base font-medium text-on-surface-variant tabular-nums">
-          Tonight · 8:00 PM – 10:00 PM
-        </span>
+
+        <div className="flex items-center gap-3">
+          <span className="font-body text-sm font-medium text-on-surface-variant tabular-nums">
+            {isSyncingPlaylists
+              ? 'Loading verified playlists...'
+              : isSyncingEpg
+                ? `${visibleChannels.length} channels · Updating XMLTV guide...`
+                : `${visibleChannels.length} channels · ${epgMatchedCount} EPG synced`}
+          </span>
+          <button
+            type="button"
+            onClick={onRefreshSources}
+            disabled={isSyncingPlaylists || isSyncingEpg}
+            aria-label="Refresh playlists and TV guide"
+            className="inline-flex h-10 w-10 cursor-pointer items-center justify-center rounded-full border border-outline bg-surface-container text-on-surface hover:border-primary focus:outline-none focus-visible:ring-2 focus-visible:ring-primary disabled:opacity-50"
+          >
+            <RefreshCw
+              className={`h-4 w-4 ${isSyncingPlaylists || isSyncingEpg ? 'animate-spin text-primary' : ''}`}
+              aria-hidden="true"
+            />
+          </button>
+        </div>
       </section>
 
       {/* 3. Electronic Program Guide (EPG) Timeline Grid */}
       <section aria-label="TV Schedule Guide" className="flex flex-col gap-4">
         <div className="hidden grid-cols-12 gap-4 px-3 font-label text-sm font-semibold text-on-surface-variant tabular-nums lg:grid">
           <div className="col-span-3">Channel</div>
-          <div className="col-span-3 text-primary">8:00 PM (Now)</div>
-          <div className="col-span-3">9:00 PM</div>
-          <div className="col-span-3">9:30 PM</div>
+          <div className="col-span-3 text-primary">On Now</div>
+          <div className="col-span-3">Up Next</div>
+          <div className="col-span-3">Later</div>
         </div>
 
         <div className="flex flex-col gap-4">
-          {visibleChannels.map((ch) => {
+          {renderedChannels.map((ch) => {
             const isSelectedChannel = ch.id === activeChannel.id;
             return (
               <div
@@ -200,6 +322,11 @@ export function LiveTvView({ initialChannelId, onWatchLive }: LiveTvViewProps) {
                   onClick={() => {
                     setSelectedChannelId(ch.id);
                     setSelectedShow(null);
+                    onWatchLive(ch);
+                  }}
+                  onFocus={() => {
+                    setSelectedChannelId(ch.id);
+                    setSelectedShow(null);
                   }}
                   className={`flex cursor-pointer items-center gap-3.5 rounded-2xl border p-4 text-left transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-primary lg:col-span-3 ${
                     isSelectedChannel
@@ -207,16 +334,24 @@ export function LiveTvView({ initialChannelId, onWatchLive }: LiveTvViewProps) {
                       : 'border-outline bg-surface-container-low hover:border-primary/50'
                   }`}
                 >
-                  <span className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl border border-outline bg-surface-container-high font-headline text-base font-bold text-primary">
-                    {ch.code}
-                  </span>
-                  <div className="min-w-0">
-                    <div className="font-label text-sm font-semibold text-primary tabular-nums">
-                      CH {ch.number}
+                  <ChannelBadge channel={ch} />
+                  <div className="min-w-0 flex-1">
+                    <div className="flex items-center gap-2 font-label text-xs font-semibold text-primary tabular-nums">
+                      <span>CH {ch.number}</span>
+                      {ch.streamSources.length > 1 && (
+                        <span className="text-on-surface-variant">
+                          · {ch.streamSources.length} mirrors
+                        </span>
+                      )}
                     </div>
-                    <div className="truncate font-headline text-[19px] font-semibold text-on-surface">
+                    <div className="truncate font-headline text-[18px] font-semibold text-on-surface">
                       {ch.name}
                     </div>
+                    {ch.flaggedDead && (
+                      <div className="font-label text-xs font-semibold text-live">
+                        Flagged Offline
+                      </div>
+                    )}
                   </div>
                 </button>
 
@@ -226,7 +361,12 @@ export function LiveTvView({ initialChannelId, onWatchLive }: LiveTvViewProps) {
                     isSelectedChannel &&
                     ((selectedShow && selectedShow.title === prog.title) ||
                       (!selectedShow && prog.isLive));
-                  const spanClass = prog.colSpan === 2 ? 'lg:col-span-6' : 'lg:col-span-3';
+                  const spanClass =
+                    ch.programs.length === 1
+                      ? 'lg:col-span-9'
+                      : prog.colSpan === 2
+                        ? 'lg:col-span-6'
+                        : 'lg:col-span-3';
                   return (
                     <button
                       key={`${ch.id}-${idx}`}
@@ -269,9 +409,7 @@ export function LiveTvView({ initialChannelId, onWatchLive }: LiveTvViewProps) {
                         ) : (
                           <span className="text-on-surface-variant">{prog.time}</span>
                         )}
-                        {prog.timeLeft && (
-                          <span className="text-primary">{prog.timeLeft}</span>
-                        )}
+                        {prog.timeLeft && <span className="text-primary">{prog.timeLeft}</span>}
                       </div>
 
                       <div className="truncate font-headline text-[18px] font-semibold text-on-surface">
@@ -293,6 +431,19 @@ export function LiveTvView({ initialChannelId, onWatchLive }: LiveTvViewProps) {
             );
           })}
         </div>
+
+        {/* Firestick DOM-Friendly Windowed Pagination */}
+        {visibleChannels.length > renderedChannels.length && (
+          <div className="flex justify-center pt-2">
+            <button
+              type="button"
+              onClick={() => setVisibleLimit((prev) => prev + PAGE_SIZE)}
+              className="cursor-pointer rounded-full border border-outline bg-surface-container px-8 py-3 font-label text-base font-semibold text-on-surface transition-colors hover:border-primary focus:outline-none focus-visible:ring-2 focus-visible:ring-primary"
+            >
+              Load More Channels ({visibleChannels.length - renderedChannels.length} remaining)
+            </button>
+          </div>
+        )}
       </section>
     </div>
   );

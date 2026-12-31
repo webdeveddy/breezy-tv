@@ -6,63 +6,70 @@ import type { SearchIndexItem } from '../workers/catalogWorker';
 import { TvImage } from './TvImage';
 
 interface SearchViewProps {
+  liveChannels: LiveChannel[];
   onOpenDetail: (id: string) => void;
   onTuneChannel: (channel: LiveChannel) => void;
 }
 
 const SEARCH_FILTERS = ['All', 'Sci-Fi', 'Drama', 'Documentary', 'Live TV'] as const;
 const LETTERS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ'.split('');
-const POPULAR_SEARCHES = ['Solaris', 'Neon', '4K'] as const;
+const POPULAR_SEARCHES = ['Solaris', 'News', 'Sports', 'Pluto'] as const;
 
 interface SearchResultItem extends SearchIndexItem {
   image: string;
   isLive?: boolean;
 }
 
-const SEARCH_CATALOG: SearchResultItem[] = [
-  ...MEDIA_CATALOG.map((m) => ({
-    id: m.id,
-    title: m.title,
-    filterKey: (m.genre === 'Adventure' ? 'Sci-Fi' : m.genre) as (typeof SEARCH_FILTERS)[number],
-    meta:
-      m.id === 'solaris-drift'
-        ? `${m.year} · ${m.genre} · ${m.quality}`
-        : m.kind === 'series'
-          ? `Series · ${m.genre} · ${m.quality}`
-          : m.genre === 'Documentary'
-            ? `Documentary · ${m.quality}`
-            : `Movie · ${m.genre} · ${m.quality}`,
-    keywords: `${m.genre} ${m.subGenreLabel} ${m.synopsis} ${m.cast ?? ''} ${m.quality}`,
-    image: m.id === 'solaris-drift' ? m.backdrop : m.cardImage,
-  })),
-  ...LIVE_CHANNELS.map((ch) => ({
-    id: ch.id,
-    title: ch.id === 'breezy-news' ? 'Breezy News 24' : ch.name,
-    filterKey: 'Live TV' as const,
-    meta: `Live TV · CH ${ch.number}`,
-    keywords: `${ch.name} ${ch.currentShow} ${ch.category} ${ch.description}`,
-    image: ch.id === 'breezy-news' ? '/assets/stitch/aida_16.jpg' : ch.previewImage,
-    isLive: true,
-  })),
-];
-
-const SEARCH_BY_ID = new Map(SEARCH_CATALOG.map((item) => [item.id, item]));
-
-export function SearchView({ onOpenDetail, onTuneChannel }: SearchViewProps) {
+export function SearchView({ liveChannels, onOpenDetail, onTuneChannel }: SearchViewProps) {
   const [query, setQuery] = useState('');
   const [activeFilter, setActiveFilter] = useState<(typeof SEARCH_FILTERS)[number]>('All');
   const [voiceActive, setVoiceActive] = useState(false);
 
+  const searchCatalog = useMemo<SearchResultItem[]>(
+    () => [
+      ...MEDIA_CATALOG.map((m) => ({
+        id: m.id,
+        title: m.title,
+        filterKey: (m.genre === 'Adventure' ? 'Sci-Fi' : m.genre) as (typeof SEARCH_FILTERS)[number],
+        meta:
+          m.id === 'solaris-drift'
+            ? `${m.year} · ${m.genre} · ${m.quality}`
+            : m.kind === 'series'
+              ? `Series · ${m.genre} · ${m.quality}`
+              : m.genre === 'Documentary'
+                ? `Documentary · ${m.quality}`
+                : `Movie · ${m.genre} · ${m.quality}`,
+        keywords: `${m.genre} ${m.subGenreLabel} ${m.synopsis} ${m.cast ?? ''} ${m.quality}`,
+        image: m.id === 'solaris-drift' ? m.backdrop : m.cardImage,
+      })),
+      ...liveChannels.slice(0, 250).map((ch) => ({
+        id: ch.id,
+        title: ch.id === 'breezy-news' ? 'Breezy News 24' : ch.name,
+        filterKey: 'Live TV' as const,
+        meta: `Live TV · CH ${ch.number}${ch.sourceName ? ` · ${ch.sourceName}` : ''}`,
+        keywords: `${ch.name} ${ch.currentShow} ${ch.category} ${ch.sourceName ?? ''} ${ch.description}`,
+        image: ch.id === 'breezy-news' ? '/assets/stitch/aida_16.jpg' : ch.previewImage,
+        isLive: true,
+      })),
+    ],
+    [liveChannels]
+  );
+
+  const searchById = useMemo(
+    () => new Map(searchCatalog.map((item) => [item.id, item])),
+    [searchCatalog]
+  );
+
   const indexPayload = useMemo<SearchIndexItem[]>(
     () =>
-      SEARCH_CATALOG.map(({ id, title, filterKey, meta, keywords }) => ({
+      searchCatalog.map(({ id, title, filterKey, meta, keywords }) => ({
         id,
         title,
         filterKey,
         meta,
         keywords,
       })),
-    []
+    [searchCatalog]
   );
 
   // Off-main-thread Web Worker search with 65ms debounce
@@ -71,9 +78,10 @@ export function SearchView({ onOpenDetail, onTuneChannel }: SearchViewProps) {
   const results = useMemo(
     () =>
       matchedIds
-        .map((id) => SEARCH_BY_ID.get(id))
+        .slice(0, 36)
+        .map((id) => searchById.get(id))
         .filter((item): item is SearchResultItem => Boolean(item)),
-    [matchedIds]
+    [matchedIds, searchById]
   );
 
   const handleVoiceClick = () => {
@@ -260,7 +268,8 @@ export function SearchView({ onOpenDetail, onTuneChannel }: SearchViewProps) {
                     onClick={() => {
                       if (item.isLive) {
                         const ch =
-                          LIVE_CHANNELS.find((c) => c.id === item.id) ?? LIVE_CHANNELS[0];
+                          liveChannels.find((c) => c.id === item.id) ??
+                          LIVE_CHANNELS[0];
                         onTuneChannel(ch);
                       } else {
                         onOpenDetail(item.id);

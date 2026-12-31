@@ -1,4 +1,4 @@
-import { Suspense, lazy, useCallback, useEffect, useRef, useState } from 'react';
+import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   DEFAULT_FAVORITE_IDS,
   DEFAULT_SETTINGS,
@@ -11,6 +11,7 @@ import {
   type NavRoute,
   type SettingsState,
 } from './data/catalog';
+import type { CustomPlaylistSource } from './data/defaultSources';
 import {
   cacheHomeFeedSnapshot,
   clearAppCaches,
@@ -20,6 +21,20 @@ import {
   type WatchProgressMap,
 } from './services/playbackStore';
 import {
+  loadCachedEpgMap,
+  loadCachedPlaylistEntries,
+  loadRegistryConfig,
+  mergeChannelsWithEpg,
+  saveRegistryConfig,
+  syncAllActivePlaylists,
+  syncXmltvEpgForChannels,
+  type EpgFeedStatus,
+  type EpgProgrammeItem,
+  type SourceLoadStatus,
+  type SourceRegistryConfig,
+} from './services/sourceRegistry';
+import type { ParsedM3uEntry } from './services/m3uParser';
+import {
   MobileBottomNav,
   MobileTopBar,
   NavigationRail,
@@ -28,6 +43,7 @@ import { HomeView } from './components/HomeView';
 import { ScreenSkeleton } from './components/ScreenSkeleton';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import type { NextEpisodeTarget, PlayerSession } from './components/PlayerOverlay';
+import type { SettingsTab } from './components/SettingsView';
 
 // Lazy-load secondary screens and HLS video player for fast <2s Fire TV cold start
 const TitleDetailView = lazy(() =>
@@ -92,7 +108,9 @@ function loadStoredSettings(): SettingsState {
 
 function moveSpatialFocus(direction: 'ArrowUp' | 'ArrowDown' | 'ArrowLeft' | 'ArrowRight') {
   const candidates = Array.from(
-    document.querySelectorAll<HTMLElement>('button:not([disabled]), input:not([disabled])')
+    document.querySelectorAll<HTMLElement>(
+      'button:not([disabled]), input:not([disabled]), a[href]'
+    )
   ).filter((el) => {
     const rect = el.getBoundingClientRect();
     return rect.width > 0 && rect.height > 0 && el.offsetParent !== null;
@@ -158,6 +176,7 @@ function moveSpatialFocus(direction: 'ArrowUp' | 'ArrowDown' | 'ArrowLeft' | 'Ar
 export default function App() {
   const [route, setRoute] = useState<NavRoute>('home');
   const [previousRoute, setPreviousRoute] = useState<Exclude<NavRoute, 'detail'>>('home');
+  const [settingsTab, setSettingsTab] = useState<SettingsTab>('general');
   const [selectedTitleId, setSelectedTitleId] = useState<string>('solaris-drift');
   const [homeBackdrop, setHomeBackdrop] = useState<string>('/assets/stitch/img_01.jpg');
   const [activeLiveChannelId, setActiveLiveChannelId] = useState<string>('breezy-news');
@@ -168,6 +187,15 @@ export default function App() {
   const [playerSession, setPlayerSession] = useState<PlayerSession | null>(null);
   const [toast, setToast] = useState<string | null>(null);
 
+  // Zero-setup DefaultSourcesRegistry & XMLTV EPG state
+  const [sourceConfig, setSourceConfig] = useState<SourceRegistryConfig>(loadRegistryConfig);
+  const [parsedEntries, setParsedEntries] = useState<ParsedM3uEntry[]>([]);
+  const [epgMap, setEpgMap] = useState<Record<string, EpgProgrammeItem[]>>({});
+  const [sourceStatuses, setSourceStatuses] = useState<Record<string, SourceLoadStatus>>({});
+  const [epgFeedStatuses, setEpgFeedStatuses] = useState<EpgFeedStatus[]>([]);
+  const [isSyncingPlaylists, setIsSyncingPlaylists] = useState<boolean>(false);
+  const [isSyncingEpg, setIsSyncingEpg] = useState<boolean>(false);
+
   const toastTimerRef = useRef<number | null>(null);
   const restoreFocusRef = useRef<HTMLElement | null>(null);
   const lastDpadMoveRef = useRef<number>(0);
@@ -177,8 +205,73 @@ export default function App() {
     if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
     toastTimerRef.current = window.setTimeout(() => {
       setToast(null);
-    }, 2400);
+    }, 2600);
   }, []);
+
+  // Merge built-in starter channels + parsed M3U sources + compressed XMLTV EPG
+  const {
+    channels: liveChannels,
+    hiddenDeadCount,
+    duplicateMergedCount,
+    epgMatchedCount,
+  } = useMemo(
+    () => mergeChannelsWithEpg(parsedEntries, epgMap, sourceConfig),
+    [epgMap, parsedEntries, sourceConfig]
+  );
+
+  const runSourcesAndEpgSync = useCallback(
+    async (cfg: SourceRegistryConfig, bypassCache = false) => {
+      setIsSyncingPlaylists(true);
+      try {
+        const { entries, statuses } = await syncAllActivePlaylists(cfg, {
+          bypassCache,
+          onSourceStatus: (status) => {
+            setSourceStatuses((prev) => ({ ...prev, [status.sourceId]: status }));
+          },
+        });
+        setParsedEntries(entries);
+        setSourceStatuses(statuses);
+
+        // Build deduplicated channel list to pass ONLY active tvg-ids to the streaming EPG parser
+        const { channels: nextChannels } = mergeChannelsWithEpg(entries, {}, cfg);
+        setIsSyncingEpg(true);
+        try {
+          const { map, feedResults } = await syncXmltvEpgForChannels(
+            nextChannels,
+            cfg.enabledEpgFeedIds
+          );
+          setEpgMap(map);
+          setEpgFeedStatuses(feedResults);
+        } catch {
+          // Keep any cached EPG silently if remote EPG host times out
+        } finally {
+          setIsSyncingEpg(false);
+        }
+      } finally {
+        setIsSyncingPlaylists(false);
+      }
+    },
+    []
+  );
+
+  // Zero-setup first launch: hydrate instantly from local IndexedDB cache, then sync verified playlists & EPG
+  // (NOTE: GitHub updater is NEVER called automatically here — strict manual-only in Settings -> Updates)
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      const [cachedEntries, cachedEpg] = await Promise.all([
+        loadCachedPlaylistEntries(),
+        loadCachedEpgMap(),
+      ]);
+      if (cancelled) return;
+      if (cachedEntries.length > 0) setParsedEntries(cachedEntries);
+      if (Object.keys(cachedEpg).length > 0) setEpgMap(cachedEpg);
+      await runSourcesAndEpgSync(loadRegistryConfig(), false);
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [runSourcesAndEpgSync]);
 
   // Cache home feed snapshot locally for instant cold start
   useEffect(() => {
@@ -187,6 +280,10 @@ export default function App() {
       cachedAt: Date.now(),
     });
   }, []);
+
+  useEffect(() => {
+    saveRegistryConfig(sourceConfig);
+  }, [sourceConfig]);
 
   useEffect(() => {
     try {
@@ -208,7 +305,17 @@ export default function App() {
     if (nextRoute !== 'detail') {
       setPreviousRoute(nextRoute);
     }
+    if (nextRoute === 'settings') {
+      setSettingsTab('general');
+    }
     setRoute(nextRoute);
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  }, []);
+
+  const handleOpenSourcesSettings = useCallback(() => {
+    setSettingsTab('sources');
+    setPreviousRoute('settings');
+    setRoute('settings');
     window.scrollTo({ top: 0, behavior: 'smooth' });
   }, []);
 
@@ -350,6 +457,114 @@ export default function App() {
     setRoute('live');
     window.scrollTo({ top: 0, behavior: 'smooth' });
   }, []);
+
+  const handleStreamDead = useCallback(
+    (url: string, title: string) => {
+      setSourceConfig((prev) => {
+        if (prev.deadStreamUrls[url]) return prev;
+        return {
+          ...prev,
+          deadStreamUrls: { ...prev.deadStreamUrls, [url]: Date.now() },
+        };
+      });
+      showToast(`Flagged offline stream on ${title}`);
+    },
+    [showToast]
+  );
+
+  const handleToggleDefaultSource = useCallback(
+    (sourceId: string) => {
+      setSourceConfig((prev) => {
+        const enabled = prev.enabledDefaultSourceIds.includes(sourceId);
+        const next: SourceRegistryConfig = {
+          ...prev,
+          enabledDefaultSourceIds: enabled
+            ? prev.enabledDefaultSourceIds.filter((id) => id !== sourceId)
+            : [...prev.enabledDefaultSourceIds, sourceId],
+        };
+        void runSourcesAndEpgSync(next, false);
+        return next;
+      });
+    },
+    [runSourcesAndEpgSync]
+  );
+
+  const handleToggleEpgFeed = useCallback(
+    (feedId: string) => {
+      setSourceConfig((prev) => {
+        const enabled = prev.enabledEpgFeedIds.includes(feedId);
+        const next: SourceRegistryConfig = {
+          ...prev,
+          enabledEpgFeedIds: enabled
+            ? prev.enabledEpgFeedIds.filter((id) => id !== feedId)
+            : [...prev.enabledEpgFeedIds, feedId],
+        };
+        void runSourcesAndEpgSync(next, false);
+        return next;
+      });
+    },
+    [runSourcesAndEpgSync]
+  );
+
+  const handleAddCustomSource = useCallback(
+    (source: CustomPlaylistSource) => {
+      setSourceConfig((prev) => {
+        const next: SourceRegistryConfig = {
+          ...prev,
+          customSources: [source, ...prev.customSources],
+        };
+        void runSourcesAndEpgSync(next, true);
+        return next;
+      });
+      showToast(`Added ${source.name}`);
+    },
+    [runSourcesAndEpgSync, showToast]
+  );
+
+  const handleToggleCustomSource = useCallback(
+    (sourceId: string) => {
+      setSourceConfig((prev) => {
+        const next: SourceRegistryConfig = {
+          ...prev,
+          customSources: prev.customSources.map((s) =>
+            s.id === sourceId ? { ...s, enabled: !s.enabled } : s
+          ),
+        };
+        void runSourcesAndEpgSync(next, false);
+        return next;
+      });
+    },
+    [runSourcesAndEpgSync]
+  );
+
+  const handleRemoveCustomSource = useCallback(
+    (sourceId: string) => {
+      setSourceConfig((prev) => {
+        const next: SourceRegistryConfig = {
+          ...prev,
+          customSources: prev.customSources.filter((s) => s.id !== sourceId),
+        };
+        void runSourcesAndEpgSync(next, false);
+        return next;
+      });
+      showToast('Removed custom source');
+    },
+    [runSourcesAndEpgSync, showToast]
+  );
+
+  const handleToggleShowDead = useCallback(() => {
+    setSourceConfig((prev) => ({ ...prev, showFlaggedDead: !prev.showFlaggedDead }));
+  }, []);
+
+  const handleResetDeadStreams = useCallback(() => {
+    setSourceConfig((prev) => ({ ...prev, deadStreamUrls: {} }));
+    showToast('Reset dead stream health flags');
+  }, [showToast]);
+
+  const handleRefreshAllSources = useCallback(() => {
+    showToast('Refreshing live playlists & XMLTV guide...');
+    void runSourcesAndEpgSync(sourceConfig, true);
+  }, [runSourcesAndEpgSync, showToast, sourceConfig]);
 
   const handleClosePlayer = useCallback(() => {
     setPlayerSession(null);
@@ -494,8 +709,14 @@ export default function App() {
 
               {route === 'live' && (
                 <LiveTvView
+                  channels={liveChannels}
                   initialChannelId={activeLiveChannelId}
+                  isSyncingPlaylists={isSyncingPlaylists}
+                  isSyncingEpg={isSyncingEpg}
+                  epgMatchedCount={epgMatchedCount}
                   onWatchLive={handleWatchLive}
+                  onOpenSourcesSettings={handleOpenSourcesSettings}
+                  onRefreshSources={handleRefreshAllSources}
                 />
               )}
 
@@ -531,6 +752,7 @@ export default function App() {
 
               {route === 'search' && (
                 <SearchView
+                  liveChannels={liveChannels}
                   onOpenDetail={handleOpenDetail}
                   onTuneChannel={handleTuneChannel}
                 />
@@ -538,8 +760,27 @@ export default function App() {
 
               {route === 'settings' && (
                 <SettingsView
+                  initialTab={settingsTab}
                   settings={settings}
+                  sourceConfig={sourceConfig}
+                  sourceStatuses={sourceStatuses}
+                  epgFeedStatuses={epgFeedStatuses}
+                  isSyncingPlaylists={isSyncingPlaylists}
+                  isSyncingEpg={isSyncingEpg}
+                  totalLiveChannels={liveChannels.length}
+                  epgMatchedCount={epgMatchedCount}
+                  hiddenDeadCount={hiddenDeadCount}
+                  duplicateMergedCount={duplicateMergedCount}
                   onToggleSetting={handleToggleSetting}
+                  onToggleDefaultSource={handleToggleDefaultSource}
+                  onToggleEpgFeed={handleToggleEpgFeed}
+                  onAddCustomSource={handleAddCustomSource}
+                  onToggleCustomSource={handleToggleCustomSource}
+                  onRemoveCustomSource={handleRemoveCustomSource}
+                  onToggleShowDead={handleToggleShowDead}
+                  onResetDeadStreams={handleResetDeadStreams}
+                  onRefreshAllSources={handleRefreshAllSources}
+                  onUpdateCommitted={(msg) => showToast(msg)}
                   onClearCache={handleClearCache}
                   onSignOut={() => {
                     handleNavigate('home');
@@ -568,6 +809,7 @@ export default function App() {
             settings={settings}
             onSaveProgress={handleSaveProgress}
             onPlayNextEpisode={handlePlayNextEpisode}
+            onStreamDead={handleStreamDead}
             onClose={handleClosePlayer}
           />
         </Suspense>

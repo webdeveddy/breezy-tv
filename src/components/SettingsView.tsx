@@ -1,10 +1,39 @@
-import { useState } from 'react';
-import { User } from 'lucide-react';
+import { useEffect, useState } from 'react';
+import { GitBranch, Radio, SlidersHorizontal, User } from 'lucide-react';
 import type { SettingsState } from '../data/catalog';
+import type { CustomPlaylistSource } from '../data/defaultSources';
+import type {
+  EpgFeedStatus,
+  SourceLoadStatus,
+  SourceRegistryConfig,
+} from '../services/sourceRegistry';
+import { SourcesSettingsPanel } from './SourcesSettingsPanel';
+import { UpdatesSettingsPanel } from './UpdatesSettingsPanel';
+
+export type SettingsTab = 'general' | 'sources' | 'updates';
 
 interface SettingsViewProps {
+  initialTab?: SettingsTab;
   settings: SettingsState;
+  sourceConfig: SourceRegistryConfig;
+  sourceStatuses: Record<string, SourceLoadStatus>;
+  epgFeedStatuses: EpgFeedStatus[];
+  isSyncingPlaylists: boolean;
+  isSyncingEpg: boolean;
+  totalLiveChannels: number;
+  epgMatchedCount: number;
+  hiddenDeadCount: number;
+  duplicateMergedCount: number;
   onToggleSetting: (key: keyof SettingsState) => void;
+  onToggleDefaultSource: (sourceId: string) => void;
+  onToggleEpgFeed: (feedId: string) => void;
+  onAddCustomSource: (source: CustomPlaylistSource) => void;
+  onToggleCustomSource: (sourceId: string) => void;
+  onRemoveCustomSource: (sourceId: string) => void;
+  onToggleShowDead: () => void;
+  onResetDeadStreams: () => void;
+  onRefreshAllSources: () => void;
+  onUpdateCommitted: (message: string) => void;
   onClearCache: () => void;
   onSignOut: () => void;
 }
@@ -53,13 +82,43 @@ function SettingToggleRow({
   );
 }
 
+const SETTINGS_TABS: { id: SettingsTab; label: string; icon: typeof SlidersHorizontal }[] = [
+  { id: 'general', label: 'General', icon: SlidersHorizontal },
+  { id: 'sources', label: 'Sources & EPG', icon: Radio },
+  { id: 'updates', label: 'Updates', icon: GitBranch },
+];
+
 export function SettingsView({
+  initialTab = 'general',
   settings,
+  sourceConfig,
+  sourceStatuses,
+  epgFeedStatuses,
+  isSyncingPlaylists,
+  isSyncingEpg,
+  totalLiveChannels,
+  epgMatchedCount,
+  hiddenDeadCount,
+  duplicateMergedCount,
   onToggleSetting,
+  onToggleDefaultSource,
+  onToggleEpgFeed,
+  onAddCustomSource,
+  onToggleCustomSource,
+  onRemoveCustomSource,
+  onToggleShowDead,
+  onResetDeadStreams,
+  onRefreshAllSources,
+  onUpdateCommitted,
   onClearCache,
   onSignOut,
 }: SettingsViewProps) {
+  const [activeTab, setActiveTab] = useState<SettingsTab>(initialTab);
   const [cacheCleared, setCacheCleared] = useState(false);
+
+  useEffect(() => {
+    setActiveTab(initialTab);
+  }, [initialTab]);
 
   return (
     <div className="flex max-w-5xl flex-1 min-w-0 flex-col gap-8">
@@ -83,118 +142,193 @@ export function SettingsView({
         </div>
 
         <span className="self-start rounded-full border border-primary bg-primary/15 px-5 py-2 font-label text-sm font-semibold text-primary tabular-nums sm:self-center whitespace-nowrap">
-          Connected · 240 Mbps
+          {totalLiveChannels} Live Channels Ready
         </span>
       </section>
 
-      {/* Grouped Settings Grid */}
-      <div className="grid grid-cols-1 gap-7 lg:grid-cols-2">
-        {/* Playback & Video */}
-        <section
-          aria-labelledby="playback-heading"
-          className="flex flex-col gap-4 rounded-2xl border border-outline bg-surface-container p-6 lg:p-7"
-        >
-          <h2 id="playback-heading" className="font-headline text-[24px] font-semibold text-on-surface">
-            Playback &amp; Video
-          </h2>
+      {/* 10-Foot Settings Section Tabs */}
+      <div
+        role="tablist"
+        aria-label="Settings Sections"
+        className="flex flex-wrap items-center gap-2.5"
+      >
+        {SETTINGS_TABS.map(({ id, label, icon: Icon }) => {
+          const active = activeTab === id;
+          return (
+            <button
+              key={id}
+              type="button"
+              role="tab"
+              aria-selected={active}
+              onClick={() => setActiveTab(id)}
+              className={`inline-flex cursor-pointer items-center gap-2.5 rounded-full px-6 py-2.5 font-label text-base font-semibold transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-primary whitespace-nowrap ${
+                active
+                  ? 'bg-primary text-on-primary shadow-lg'
+                  : 'border border-outline bg-surface-container text-on-surface-variant hover:border-primary hover:text-on-surface'
+              }`}
+            >
+              <Icon className="h-4 w-4" aria-hidden="true" />
+              <span>{label}</span>
+            </button>
+          );
+        })}
+      </div>
 
-          <SettingToggleRow
-            title="4K HDR10+ Streaming"
-            description="Prioritize highest available bitrate"
-            enabled={settings.hdrStreaming}
-            highlighted
-            onToggle={() => onToggleSetting('hdrStreaming')}
-          />
-          <SettingToggleRow
-            title="Autoplay Next Episode"
-            description="Start next episode after 5 seconds"
-            enabled={settings.autoplayNext}
-            onToggle={() => onToggleSetting('autoplayNext')}
-          />
-          <SettingToggleRow
-            title="Match Frame Rate"
-            description="Sync TV refresh rate to 24p cinema"
-            enabled={settings.matchFrameRate}
-            onToggle={() => onToggleSetting('matchFrameRate')}
-          />
-        </section>
+      {activeTab === 'general' && (
+        <>
+          {/* Grouped Settings Grid */}
+          <div className="grid grid-cols-1 gap-7 lg:grid-cols-2">
+            {/* Playback & Video */}
+            <section
+              aria-labelledby="playback-heading"
+              className="flex flex-col gap-4 rounded-2xl border border-outline bg-surface-container p-6 lg:p-7"
+            >
+              <h2
+                id="playback-heading"
+                className="font-headline text-[24px] font-semibold text-on-surface"
+              >
+                Playback &amp; Video
+              </h2>
 
-        {/* Audio & Accessibility */}
-        <section
-          aria-labelledby="audio-heading"
-          className="flex flex-col gap-4 rounded-2xl border border-outline bg-surface-container p-6 lg:p-7"
-        >
-          <h2 id="audio-heading" className="font-headline text-[24px] font-semibold text-on-surface">
-            Audio &amp; Accessibility
-          </h2>
+              <SettingToggleRow
+                title="4K HDR10+ Streaming"
+                description="Prioritize highest available bitrate"
+                enabled={settings.hdrStreaming}
+                highlighted
+                onToggle={() => onToggleSetting('hdrStreaming')}
+              />
+              <SettingToggleRow
+                title="Autoplay Next Episode"
+                description="Start next episode after 5 seconds"
+                enabled={settings.autoplayNext}
+                onToggle={() => onToggleSetting('autoplayNext')}
+              />
+              <SettingToggleRow
+                title="Match Frame Rate"
+                description="Sync TV refresh rate to 24p cinema"
+                enabled={settings.matchFrameRate}
+                onToggle={() => onToggleSetting('matchFrameRate')}
+              />
+            </section>
 
-          <SettingToggleRow
-            title="Dolby Atmos Passthrough"
-            description="Send spatial audio to soundbar"
-            enabled={settings.dolbyAtmos}
-            onToggle={() => onToggleSetting('dolbyAtmos')}
-          />
-          <SettingToggleRow
-            title="Voice Search Microphone"
-            description="Allow remote mic button queries"
-            enabled={settings.voiceMic}
-            onToggle={() => onToggleSetting('voiceMic')}
-          />
+            {/* Audio & Accessibility */}
+            <section
+              aria-labelledby="audio-heading"
+              className="flex flex-col gap-4 rounded-2xl border border-outline bg-surface-container p-6 lg:p-7"
+            >
+              <h2
+                id="audio-heading"
+                className="font-headline text-[24px] font-semibold text-on-surface"
+              >
+                Audio &amp; Accessibility
+              </h2>
 
-          <button
-            type="button"
-            role="switch"
-            aria-checked={settings.overscanSafe}
-            onClick={() => onToggleSetting('overscanSafe')}
-            className="flex w-full cursor-pointer flex-col justify-between gap-3 rounded-2xl border border-outline bg-surface-container-low p-4 text-left transition-colors hover:border-primary focus:outline-none focus-visible:ring-2 focus-visible:ring-primary sm:flex-row sm:items-center"
+              <SettingToggleRow
+                title="Dolby Atmos Passthrough"
+                description="Send spatial audio to soundbar"
+                enabled={settings.dolbyAtmos}
+                onToggle={() => onToggleSetting('dolbyAtmos')}
+              />
+              <SettingToggleRow
+                title="Voice Search Microphone"
+                description="Allow remote mic button queries"
+                enabled={settings.voiceMic}
+                onToggle={() => onToggleSetting('voiceMic')}
+              />
+
+              <button
+                type="button"
+                role="switch"
+                aria-checked={settings.overscanSafe}
+                onClick={() => onToggleSetting('overscanSafe')}
+                className="flex w-full cursor-pointer flex-col justify-between gap-3 rounded-2xl border border-outline bg-surface-container-low p-4 text-left transition-colors hover:border-primary focus:outline-none focus-visible:ring-2 focus-visible:ring-primary sm:flex-row sm:items-center"
+              >
+                <div className="flex flex-col gap-0.5">
+                  <span className="font-headline text-[20px] font-semibold text-on-surface">
+                    Display Overscan Margin
+                  </span>
+                  <span className="font-body text-sm text-on-surface-variant">
+                    {settings.overscanSafe
+                      ? '5% safe area calibrated'
+                      : 'Standard edge-to-edge fit'}
+                  </span>
+                </div>
+                <span className="self-start rounded-full border border-outline bg-surface-container-high px-3.5 py-1 font-label text-sm font-semibold text-primary sm:self-center whitespace-nowrap">
+                  {settings.overscanSafe ? '5% Safe' : 'Standard'}
+                </span>
+              </button>
+            </section>
+          </div>
+
+          {/* Device Actions */}
+          <section
+            aria-label="Device Actions"
+            className="flex flex-wrap items-center justify-between gap-4 rounded-2xl border border-outline bg-surface-container-low p-6 lg:p-7"
           >
             <div className="flex flex-col gap-0.5">
               <span className="font-headline text-[20px] font-semibold text-on-surface">
-                Display Overscan Margin
+                Breezy TV v4.2.0
               </span>
               <span className="font-body text-sm text-on-surface-variant">
-                {settings.overscanSafe ? '5% safe area calibrated' : 'Standard edge-to-edge fit'}
+                Manual GitHub updates available under Settings → Updates
               </span>
             </div>
-            <span className="self-start rounded-full border border-outline bg-surface-container-high px-3.5 py-1 font-label text-sm font-semibold text-primary sm:self-center whitespace-nowrap">
-              {settings.overscanSafe ? '5% Safe' : 'Standard'}
-            </span>
-          </button>
-        </section>
-      </div>
 
-      {/* Device Actions */}
-      <section
-        aria-label="Device Actions"
-        className="flex flex-wrap items-center justify-between gap-4 rounded-2xl border border-outline bg-surface-container-low p-6 lg:p-7"
-      >
-        <div className="flex flex-col gap-0.5">
-          <span className="font-headline text-[20px] font-semibold text-on-surface">
-            Breezy TV v4.2.0
-          </span>
-          <span className="font-body text-sm text-on-surface-variant">System is up to date</span>
-        </div>
+            <div className="flex flex-wrap items-center gap-3">
+              <button
+                type="button"
+                onClick={() => setActiveTab('updates')}
+                className="cursor-pointer rounded-full border border-primary/60 bg-primary/15 px-6 py-2.5 font-label text-base font-semibold text-primary transition-colors hover:bg-primary hover:text-on-primary focus:outline-none focus-visible:ring-2 focus-visible:ring-primary whitespace-nowrap"
+              >
+                Open Updates
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  onClearCache();
+                  setCacheCleared(true);
+                }}
+                className="cursor-pointer rounded-full border border-outline bg-surface-container px-6 py-2.5 font-label text-base font-semibold text-on-surface transition-colors hover:border-primary focus:outline-none focus-visible:ring-2 focus-visible:ring-primary whitespace-nowrap"
+              >
+                {cacheCleared ? 'Cache Cleared' : 'Clear Cache'}
+              </button>
+              <button
+                type="button"
+                onClick={onSignOut}
+                className="cursor-pointer rounded-full border border-live bg-surface-container px-6 py-2.5 font-label text-base font-semibold text-on-surface transition-colors hover:bg-live hover:text-on-live focus:outline-none focus-visible:ring-2 focus-visible:ring-live whitespace-nowrap"
+              >
+                Sign Out
+              </button>
+            </div>
+          </section>
+        </>
+      )}
 
-        <div className="flex flex-wrap items-center gap-3">
-          <button
-            type="button"
-            onClick={() => {
-              onClearCache();
-              setCacheCleared(true);
-            }}
-            className="cursor-pointer rounded-full border border-outline bg-surface-container px-6 py-2.5 font-label text-base font-semibold text-on-surface transition-colors hover:border-primary focus:outline-none focus-visible:ring-2 focus-visible:ring-primary whitespace-nowrap"
-          >
-            {cacheCleared ? 'Cache Cleared' : 'Clear Cache'}
-          </button>
-          <button
-            type="button"
-            onClick={onSignOut}
-            className="cursor-pointer rounded-full border border-live bg-surface-container px-6 py-2.5 font-label text-base font-semibold text-on-surface transition-colors hover:bg-live hover:text-on-live focus:outline-none focus-visible:ring-2 focus-visible:ring-live whitespace-nowrap"
-          >
-            Sign Out
-          </button>
-        </div>
-      </section>
+      {activeTab === 'sources' && (
+        <SourcesSettingsPanel
+          config={sourceConfig}
+          sourceStatuses={sourceStatuses}
+          epgFeedStatuses={epgFeedStatuses}
+          isSyncingPlaylists={isSyncingPlaylists}
+          isSyncingEpg={isSyncingEpg}
+          totalLiveChannels={totalLiveChannels}
+          epgMatchedCount={epgMatchedCount}
+          hiddenDeadCount={hiddenDeadCount}
+          duplicateMergedCount={duplicateMergedCount}
+          onToggleDefaultSource={onToggleDefaultSource}
+          onToggleEpgFeed={onToggleEpgFeed}
+          onAddCustomSource={onAddCustomSource}
+          onToggleCustomSource={onToggleCustomSource}
+          onRemoveCustomSource={onRemoveCustomSource}
+          onToggleShowDead={onToggleShowDead}
+          onResetDeadStreams={onResetDeadStreams}
+          onRefreshAll={onRefreshAllSources}
+        />
+      )}
+
+      {activeTab === 'updates' && (
+        <UpdatesSettingsPanel onUpdateCommitted={onUpdateCommitted} />
+      )}
     </div>
   );
 }

@@ -2,6 +2,8 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import Hls from 'hls.js';
 import {
   ArrowLeft,
+  Copy,
+  ExternalLink,
   FastForward,
   Maximize2,
   Pause,
@@ -14,6 +16,11 @@ import {
   Volume2,
   VolumeX,
 } from 'lucide-react';
+import {
+  EXTERNAL_PLAYERS,
+  buildAndroidExternalPlayerIntent,
+  type ExternalPlayerTarget,
+} from '../services/githubUpdaterClient';
 import type { SettingsState, StreamSource } from '../data/catalog';
 import {
   COMPLETION_THRESHOLD_PERCENT,
@@ -55,12 +62,13 @@ interface PlayerOverlayProps {
     episodeId?: string
   ) => void;
   onPlayNextEpisode?: (next: NextEpisodeTarget) => void;
+  onStreamDead?: (url: string, title: string) => void;
   onClose: () => void;
 }
 
 type AspectMode = 'fit' | 'fill' | '16:9' | 'stretch';
 type SubtitleMode = 'off' | 'en' | 'es';
-type ActiveDrawer = null | 'quality' | 'audio' | 'subtitles';
+type ActiveDrawer = null | 'quality' | 'audio' | 'subtitles' | 'external';
 
 interface QualityOption {
   levelIndex: number; // -1 = Auto
@@ -99,6 +107,7 @@ export function PlayerOverlay({
   settings,
   onSaveProgress,
   onPlayNextEpisode,
+  onStreamDead,
   onClose,
 }: PlayerOverlayProps) {
   const videoRef = useRef<HTMLVideoElement | null>(null);
@@ -299,6 +308,9 @@ export function PlayerOverlay({
 
     const triggerFailoverOrError = (reason: string) => {
       if (cancelled) return;
+      if (session.isLive && currentSource?.url) {
+        onStreamDead?.(currentSource.url, session.title);
+      }
       if (sourceIndex + 1 < session.sources.length) {
         retryAttemptRef.current = 0;
         setStatusNote(`Primary stream interrupted. Switching to ${session.sources[sourceIndex + 1].label}...`);
@@ -430,10 +442,12 @@ export function PlayerOverlay({
   }, [
     cleanupMediaEngine,
     currentSource,
+    onStreamDead,
     reloadNonce,
     session.isLive,
     session.resumeTimeSec,
     session.sources,
+    session.title,
     sourceIndex,
   ]);
 
@@ -640,6 +654,31 @@ export function PlayerOverlay({
     wakeOsd();
   };
 
+  const handleLaunchExternalPlayer = (target: ExternalPlayerTarget) => {
+    if (!currentSource?.url) return;
+    const intentUri = buildAndroidExternalPlayerIntent(currentSource.url, target, session.title);
+    if (!intentUri) {
+      flashSeekBadge('Invalid stream URL');
+      return;
+    }
+    videoRef.current?.pause();
+    persistProgressNow();
+    const playerName = EXTERNAL_PLAYERS.find((p) => p.id === target)?.name ?? 'External Player';
+    flashSeekBadge(`Launching ${playerName}...`);
+    const link = document.createElement('a');
+    link.href = intentUri;
+    link.rel = 'noopener noreferrer';
+    link.click();
+    setActiveDrawer(null);
+  };
+
+  const handleCopyStreamUrl = () => {
+    if (!currentSource?.url) return;
+    navigator.clipboard?.writeText(currentSource.url).catch(() => {});
+    flashSeekBadge('Stream URL copied');
+    setActiveDrawer(null);
+  };
+
   // Full Fire TV Remote & Keyboard Controls
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -796,6 +835,14 @@ export function PlayerOverlay({
               )}
               <button
                 type="button"
+                onClick={() => handleLaunchExternalPlayer('vlc')}
+                className="inline-flex cursor-pointer items-center gap-2 rounded-full border border-primary/60 bg-primary/15 px-6 py-3 font-body text-lg font-semibold text-primary hover:bg-primary hover:text-on-primary focus:outline-none focus-visible:ring-2 focus-visible:ring-primary"
+              >
+                <ExternalLink className="h-5 w-5" aria-hidden="true" />
+                <span>Open in VLC</span>
+              </button>
+              <button
+                type="button"
                 onClick={handleExit}
                 className="inline-flex cursor-pointer items-center gap-2 rounded-full border border-outline bg-surface-container-low px-6 py-3 font-body text-lg font-semibold text-on-surface-variant hover:text-on-surface focus:outline-none focus-visible:ring-2 focus-visible:ring-primary"
               >
@@ -915,7 +962,7 @@ export function PlayerOverlay({
           osdVisible ? 'opacity-100' : 'pointer-events-none opacity-0'
         }`}
       >
-        {/* Contextual Track Selector Drawer (Quality / Audio / Subtitles) */}
+        {/* Contextual Track & External Player Drawer */}
         {activeDrawer && (
           <div className="self-end rounded-2xl border border-outline bg-surface-container/95 p-4 shadow-2xl backdrop-blur-xl">
             <div className="mb-3 font-label text-sm font-semibold text-on-surface-variant uppercase">
@@ -923,7 +970,9 @@ export function PlayerOverlay({
                 ? 'Video Quality'
                 : activeDrawer === 'audio'
                   ? 'Audio Track'
-                  : 'Subtitles & Captions'}
+                  : activeDrawer === 'external'
+                    ? 'Open in External Player (Android TV ACTION_VIEW)'
+                    : 'Subtitles & Captions'}
             </div>
             <div className="flex flex-wrap gap-2">
               {activeDrawer === 'quality' &&
@@ -977,6 +1026,30 @@ export function PlayerOverlay({
                     {opt.label}
                   </button>
                 ))}
+
+              {activeDrawer === 'external' && (
+                <>
+                  {EXTERNAL_PLAYERS.map((player) => (
+                    <button
+                      key={player.id}
+                      type="button"
+                      onClick={() => handleLaunchExternalPlayer(player.id)}
+                      className="inline-flex cursor-pointer items-center gap-2 rounded-full border border-outline bg-surface-container-low px-4 py-2 font-label text-sm font-semibold text-on-surface hover:border-primary hover:bg-primary hover:text-on-primary focus:outline-none focus-visible:ring-2 focus-visible:ring-primary"
+                    >
+                      <ExternalLink className="h-4 w-4" aria-hidden="true" />
+                      <span>{player.name}</span>
+                    </button>
+                  ))}
+                  <button
+                    type="button"
+                    onClick={handleCopyStreamUrl}
+                    className="inline-flex cursor-pointer items-center gap-2 rounded-full border border-outline bg-surface-container-high px-4 py-2 font-label text-sm font-semibold text-on-surface-variant hover:border-primary hover:text-on-surface focus:outline-none focus-visible:ring-2 focus-visible:ring-primary"
+                  >
+                    <Copy className="h-4 w-4" aria-hidden="true" />
+                    <span>Copy Stream URL</span>
+                  </button>
+                </>
+              )}
             </div>
           </div>
         )}
@@ -1164,6 +1237,22 @@ export function PlayerOverlay({
             >
               <Maximize2 className="h-4 w-4" aria-hidden="true" />
               <span>{ASPECT_LABELS[aspectMode]}</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() =>
+                setActiveDrawer((d) => (d === 'external' ? null : 'external'))
+              }
+              aria-label="Open in external player"
+              className={`inline-flex h-12 cursor-pointer items-center gap-2 rounded-full border px-4 font-label text-sm font-semibold transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-primary ${
+                activeDrawer === 'external'
+                  ? 'border-primary bg-primary/15 text-primary'
+                  : 'border-outline bg-surface-container/90 text-on-surface hover:border-primary'
+              }`}
+            >
+              <ExternalLink className="h-4 w-4" aria-hidden="true" />
+              <span>External</span>
             </button>
 
             <button

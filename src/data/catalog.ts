@@ -72,10 +72,22 @@ export interface EpgProgram {
 
 export interface LiveChannel {
   id: string;
+  tvgId?: string;
   code: string;
   number: string;
   name: string;
-  category: 'News' | 'Sports' | 'Movies' | 'Nature & 4K';
+  category:
+    | 'News'
+    | 'Sports'
+    | 'Kids'
+    | 'Movies'
+    | 'Documentaries'
+    | 'Entertainment'
+    | 'Nature & 4K';
+  logo?: string;
+  sourceId?: string;
+  sourceName?: string;
+  flaggedDead?: boolean;
   currentShow: string;
   timeSlot: string;
   description: string;
