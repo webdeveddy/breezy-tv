@@ -1,0 +1,1191 @@
+import { useCallback, useEffect, useRef, useState } from 'react';
+import Hls from 'hls.js';
+import {
+  ArrowLeft,
+  FastForward,
+  Maximize2,
+  Pause,
+  Play,
+  RefreshCw,
+  Rewind,
+  Settings2,
+  SkipForward,
+  Subtitles,
+  Volume2,
+  VolumeX,
+} from 'lucide-react';
+import type { SettingsState, StreamSource } from '../data/catalog';
+import {
+  COMPLETION_THRESHOLD_PERCENT,
+  formatTimecode,
+} from '../services/playbackStore';
+
+export interface NextEpisodeTarget {
+  mediaId: string;
+  episodeId: string;
+  label: string;
+  title: string;
+  image: string;
+  duration: string;
+  durationSec: number;
+  sources: StreamSource[];
+}
+
+export interface PlayerSession {
+  mediaId: string;
+  episodeId?: string;
+  title: string;
+  subtitle: string;
+  image: string;
+  quality: string;
+  sources: StreamSource[];
+  isLive?: boolean;
+  resumeTimeSec?: number;
+  fallbackDurationSec?: number;
+  nextEpisode?: NextEpisodeTarget;
+}
+
+interface PlayerOverlayProps {
+  session: PlayerSession;
+  settings: SettingsState;
+  onSaveProgress: (
+    mediaId: string,
+    positionSec: number,
+    durationSec: number,
+    episodeId?: string
+  ) => void;
+  onPlayNextEpisode?: (next: NextEpisodeTarget) => void;
+  onClose: () => void;
+}
+
+type AspectMode = 'fit' | 'fill' | '16:9' | 'stretch';
+type SubtitleMode = 'off' | 'en' | 'es';
+type ActiveDrawer = null | 'quality' | 'audio' | 'subtitles';
+
+interface QualityOption {
+  levelIndex: number; // -1 = Auto
+  label: string;
+}
+
+interface AudioOption {
+  trackIndex: number;
+  label: string;
+}
+
+const ASPECT_LABELS: Record<AspectMode, string> = {
+  fit: 'Fit',
+  fill: 'Fill',
+  '16:9': '16:9',
+  stretch: 'Stretch',
+};
+
+const ASPECT_ORDER: AspectMode[] = ['fit', 'fill', '16:9', 'stretch'];
+
+const SAMPLE_CAPTIONS: Record<Exclude<SubtitleMode, 'off'>, string[]> = {
+  en: [
+    'Orbital telemetry locked. Signal strength holding steady.',
+    'Switching relay to secondary low-latency channel.',
+    'All sectors nominal. Continuing deep-space scan.',
+  ],
+  es: [
+    'Telemetría orbital fijada. Señal estable.',
+    'Cambiando enlace al canal secundario de baja latencia.',
+    'Todos los sectores nominales. Continuando escaneo.',
+  ],
+};
+
+export function PlayerOverlay({
+  session,
+  settings,
+  onSaveProgress,
+  onPlayNextEpisode,
+  onClose,
+}: PlayerOverlayProps) {
+  const videoRef = useRef<HTMLVideoElement | null>(null);
+  const hlsRef = useRef<Hls | null>(null);
+  const osdTimerRef = useRef<number | null>(null);
+  const retryTimerRef = useRef<number | null>(null);
+  const seekBadgeTimerRef = useRef<number | null>(null);
+  const retryAttemptRef = useRef<number>(0);
+  const playBtnRef = useRef<HTMLButtonElement | null>(null);
+  const retryBtnRef = useRef<HTMLButtonElement | null>(null);
+  const lastSavedSecRef = useRef<number>(0);
+
+  const [sourceIndex, setSourceIndex] = useState(0);
+  const [reloadNonce, setReloadNonce] = useState(0);
+  const [isPlaying, setIsPlaying] = useState(true);
+  const [isBuffering, setIsBuffering] = useState(true);
+  const [streamError, setStreamError] = useState<string | null>(null);
+  const [statusNote, setStatusNote] = useState<string | null>(null);
+
+  const [currentTime, setCurrentTime] = useState(session.resumeTimeSec ?? 0);
+  const [duration, setDuration] = useState(session.fallbackDurationSec ?? 600);
+  const [bufferedPercent, setBufferedPercent] = useState(0);
+  const [muted, setMuted] = useState(false);
+
+  const [osdVisible, setOsdVisible] = useState(true);
+  const [activeDrawer, setActiveDrawer] = useState<ActiveDrawer>(null);
+  const [seekBadge, setSeekBadge] = useState<string | null>(null);
+
+  const [qualityOptions, setQualityOptions] = useState<QualityOption[]>([
+    { levelIndex: -1, label: 'Auto' },
+    { levelIndex: 2, label: '1080p' },
+    { levelIndex: 1, label: '720p' },
+  ]);
+  const [selectedQuality, setSelectedQuality] = useState<number>(-1);
+  const [activeRenditionLabel, setActiveRenditionLabel] = useState<string>(session.quality);
+
+  const [audioOptions, setAudioOptions] = useState<AudioOption[]>([
+    {
+      trackIndex: 0,
+      label: settings.dolbyAtmos ? 'English (Dolby Atmos)' : 'English (Stereo)',
+    },
+    { trackIndex: 1, label: 'Original Audio' },
+  ]);
+  const [selectedAudio, setSelectedAudio] = useState<number>(0);
+
+  const [subtitleMode, setSubtitleMode] = useState<SubtitleMode>('off');
+  const [aspectMode, setAspectMode] = useState<AspectMode>('fit');
+
+  const [upNextCountdown, setUpNextCountdown] = useState<number | null>(null);
+  const [upNextDismissed, setUpNextDismissed] = useState(false);
+
+  const currentSource = session.sources[sourceIndex] ?? session.sources[0];
+
+  const wakeOsd = useCallback(() => {
+    setOsdVisible(true);
+    if (osdTimerRef.current) window.clearTimeout(osdTimerRef.current);
+    osdTimerRef.current = window.setTimeout(() => {
+      setActiveDrawer((drawer) => {
+        if (drawer !== null) return drawer;
+        setOsdVisible(false);
+        return null;
+      });
+    }, 4000);
+  }, []);
+
+  const flashSeekBadge = useCallback((label: string) => {
+    setSeekBadge(label);
+    if (seekBadgeTimerRef.current) window.clearTimeout(seekBadgeTimerRef.current);
+    seekBadgeTimerRef.current = window.setTimeout(() => setSeekBadge(null), 950);
+  }, []);
+
+  const persistProgressNow = useCallback(() => {
+    if (session.isLive) return;
+    const video = videoRef.current;
+    const pos = video && Number.isFinite(video.currentTime) ? video.currentTime : currentTime;
+    const dur =
+      video && Number.isFinite(video.duration) && video.duration > 0 ? video.duration : duration;
+    if (dur > 0 && pos >= 1) {
+      lastSavedSecRef.current = pos;
+      onSaveProgress(session.mediaId, pos, dur, session.episodeId);
+    }
+  }, [currentTime, duration, onSaveProgress, session.episodeId, session.isLive, session.mediaId]);
+
+  const cleanupMediaEngine = useCallback(() => {
+    if (retryTimerRef.current) {
+      window.clearTimeout(retryTimerRef.current);
+      retryTimerRef.current = null;
+    }
+    if (hlsRef.current) {
+      try {
+        hlsRef.current.stopLoad();
+        hlsRef.current.detachMedia();
+        hlsRef.current.destroy();
+      } catch {
+        // Ignore teardown errors
+      }
+      hlsRef.current = null;
+    }
+    const video = videoRef.current;
+    if (video) {
+      try {
+        video.pause();
+        video.removeAttribute('src');
+        video.load();
+      } catch {
+        // Ignore video reset errors
+      }
+    }
+    if ('mediaSession' in navigator) {
+      try {
+        navigator.mediaSession.playbackState = 'none';
+      } catch {
+        // Ignore unsupported mediaSession state
+      }
+    }
+  }, []);
+
+  const handleExit = useCallback(() => {
+    persistProgressNow();
+    cleanupMediaEngine();
+    onClose();
+  }, [cleanupMediaEngine, onClose, persistProgressNow]);
+
+  const handleSwitchSource = useCallback(() => {
+    if (session.sources.length <= 1) {
+      retryAttemptRef.current = 0;
+      setStreamError(null);
+      setReloadNonce((n) => n + 1);
+      return;
+    }
+    retryAttemptRef.current = 0;
+    setStreamError(null);
+    setStatusNote('Switching to backup stream source...');
+    setSourceIndex((prev) => (prev + 1) % session.sources.length);
+  }, [session.sources.length]);
+
+  const handleRetry = useCallback(() => {
+    retryAttemptRef.current = 0;
+    setStreamError(null);
+    setStatusNote('Reconnecting to stream...');
+    setReloadNonce((n) => n + 1);
+  }, []);
+
+  // Reset state when switching session (e.g. Next Episode)
+  useEffect(() => {
+    setSourceIndex(0);
+    setReloadNonce(0);
+    setStreamError(null);
+    setStatusNote(null);
+    setUpNextCountdown(null);
+    setUpNextDismissed(false);
+    setCurrentTime(session.resumeTimeSec ?? 0);
+    setDuration(session.fallbackDurationSec ?? 600);
+    retryAttemptRef.current = 0;
+  }, [session.mediaId, session.episodeId, session.resumeTimeSec, session.fallbackDurationSec]);
+
+  // Attach HLS.js / Native HLS streaming engine with automatic backoff & failover
+  useEffect(() => {
+    const video = videoRef.current;
+    if (!video || !currentSource) return;
+
+    cleanupMediaEngine();
+    setIsBuffering(true);
+    setStreamError(null);
+    let cancelled = false;
+
+    const seekToResumeIfNeeded = () => {
+      if (
+        !session.isLive &&
+        session.resumeTimeSec &&
+        session.resumeTimeSec > 5 &&
+        Number.isFinite(video.duration) &&
+        video.duration > 30
+      ) {
+        const target = Math.min(session.resumeTimeSec, Math.max(0, video.duration - 15));
+        video.currentTime = target;
+      }
+    };
+
+    const attemptPlay = () => {
+      video
+        .play()
+        .then(() => {
+          if (!cancelled) {
+            setIsPlaying(true);
+            setStatusNote(null);
+          }
+        })
+        .catch(() => {
+          // Autoplay policy fallback: try muted start so stream still boots cleanly
+          video.muted = true;
+          setMuted(true);
+          video.play().catch(() => {
+            if (!cancelled) setIsPlaying(false);
+          });
+        });
+    };
+
+    const triggerFailoverOrError = (reason: string) => {
+      if (cancelled) return;
+      if (sourceIndex + 1 < session.sources.length) {
+        retryAttemptRef.current = 0;
+        setStatusNote(`Primary stream interrupted. Switching to ${session.sources[sourceIndex + 1].label}...`);
+        setSourceIndex((idx) => idx + 1);
+      } else {
+        setIsBuffering(false);
+        setStreamError(reason);
+        requestAnimationFrame(() => retryBtnRef.current?.focus());
+      }
+    };
+
+    const scheduleNetworkRetry = (hlsInstance: Hls, reason: string) => {
+      const attempt = retryAttemptRef.current;
+      if (attempt < 3) {
+        const delayMs = 1000 * Math.pow(2, attempt); // 1s, 2s, 4s exponential backoff
+        retryAttemptRef.current = attempt + 1;
+        setStatusNote(`Connection hiccup. Retrying in ${delayMs / 1000}s (${attempt + 1}/3)...`);
+        retryTimerRef.current = window.setTimeout(() => {
+          if (!cancelled) hlsInstance.startLoad();
+        }, delayMs);
+      } else {
+        triggerFailoverOrError(reason);
+      }
+    };
+
+    if (currentSource.type === 'hls' && Hls.isSupported()) {
+      const hls = new Hls({
+        enableWorker: true,
+        lowLatencyMode: Boolean(session.isLive),
+        startLevel: -1,
+        maxBufferLength: 20,
+        maxMaxBufferLength: 45,
+        backBufferLength: 15,
+        maxBufferHole: 0.5,
+        manifestLoadingTimeOut: 8000,
+        manifestLoadingMaxRetry: 2,
+        levelLoadingTimeOut: 8000,
+        fragLoadingTimeOut: 10000,
+        abrEwmaFastLive: 3.0,
+        abrEwmaSlowLive: 9.0,
+      });
+
+      hlsRef.current = hls;
+      hls.loadSource(currentSource.url);
+      hls.attachMedia(video);
+
+      hls.on(Hls.Events.MANIFEST_PARSED, (_event, data) => {
+        if (cancelled) return;
+        retryAttemptRef.current = 0;
+        setStatusNote(null);
+
+        if (data.levels && data.levels.length > 0) {
+          const uniqueHeights = new Map<number, number>();
+          data.levels.forEach((lvl, idx) => {
+            const h = lvl.height || Math.round(lvl.bitrate / 4000);
+            if (h > 0 && !uniqueHeights.has(h)) {
+              uniqueHeights.set(h, idx);
+            }
+          });
+          const sorted = Array.from(uniqueHeights.entries())
+            .sort((a, b) => b[0] - a[0])
+            .map(([h, idx]) => ({ levelIndex: idx, label: `${h}p` }));
+          setQualityOptions([{ levelIndex: -1, label: 'Auto' }, ...sorted]);
+          setSelectedQuality(-1);
+        }
+
+        if (hls.audioTracks && hls.audioTracks.length > 0) {
+          setAudioOptions(
+            hls.audioTracks.map((t, idx) => ({
+              trackIndex: idx,
+              label: t.name || t.lang || `Audio Track ${idx + 1}`,
+            }))
+          );
+          setSelectedAudio(Math.max(0, hls.audioTrack));
+        }
+
+        seekToResumeIfNeeded();
+        attemptPlay();
+      });
+
+      hls.on(Hls.Events.LEVEL_SWITCHED, (_event, data) => {
+        if (cancelled) return;
+        const level = hls.levels[data.level];
+        if (level?.height) {
+          setActiveRenditionLabel(`${level.height}p`);
+        }
+      });
+
+      hls.on(Hls.Events.ERROR, (_event, data) => {
+        if (cancelled || !data.fatal) return;
+        if (data.type === Hls.ErrorTypes.NETWORK_ERROR) {
+          scheduleNetworkRetry(
+            hls,
+            'We could not reach this video stream. Check your connection or switch to another source.'
+          );
+        } else if (data.type === Hls.ErrorTypes.MEDIA_ERROR) {
+          setStatusNote('Recovering video decoder...');
+          hls.recoverMediaError();
+        } else {
+          triggerFailoverOrError(
+            'Playback stopped unexpectedly. Try reconnecting or switching the stream source.'
+          );
+        }
+      });
+    } else if (video.canPlayType('application/vnd.apple.mpegurl')) {
+      video.src = currentSource.url;
+      video.addEventListener(
+        'loadedmetadata',
+        () => {
+          if (cancelled) return;
+          seekToResumeIfNeeded();
+          attemptPlay();
+        },
+        { once: true }
+      );
+      video.addEventListener(
+        'error',
+        () => triggerFailoverOrError('This stream could not be played right now.'),
+        { once: true }
+      );
+    } else {
+      triggerFailoverOrError('Adaptive HLS streaming is not supported in this browser.');
+    }
+
+    return () => {
+      cancelled = true;
+      cleanupMediaEngine();
+    };
+  }, [
+    cleanupMediaEngine,
+    currentSource,
+    reloadNonce,
+    session.isLive,
+    session.resumeTimeSec,
+    session.sources,
+    sourceIndex,
+  ]);
+
+  // Video element lifecycle listeners & periodic Continue Watching persistence
+  useEffect(() => {
+    const video = videoRef.current;
+    if (!video) return;
+
+    const onWaiting = () => setIsBuffering(true);
+    const onPlaying = () => {
+      setIsBuffering(false);
+      setIsPlaying(true);
+      if ('mediaSession' in navigator) {
+        try {
+          navigator.mediaSession.playbackState = 'playing';
+        } catch {
+          // Ignore
+        }
+      }
+    };
+    const onPause = () => {
+      setIsPlaying(false);
+      persistProgressNow();
+      if ('mediaSession' in navigator) {
+        try {
+          navigator.mediaSession.playbackState = 'paused';
+        } catch {
+          // Ignore
+        }
+      }
+    };
+    const onLoadedMetadata = () => {
+      if (Number.isFinite(video.duration) && video.duration > 0) {
+        setDuration(video.duration);
+      }
+    };
+    const onTimeUpdate = () => {
+      const t = video.currentTime;
+      const d = Number.isFinite(video.duration) && video.duration > 0 ? video.duration : duration;
+      setCurrentTime(t);
+      if (d > 0) {
+        setDuration(d);
+        if (video.buffered.length > 0) {
+          const end = video.buffered.end(video.buffered.length - 1);
+          setBufferedPercent(Math.min(100, Math.round((end / d) * 100)));
+        }
+
+        // Save progress every 3 seconds
+        if (!session.isLive && Math.abs(t - lastSavedSecRef.current) >= 3) {
+          lastSavedSecRef.current = t;
+          onSaveProgress(session.mediaId, t, d, session.episodeId);
+        }
+
+        // Trigger Next Episode auto-play countdown at >= 92% watched
+        const pct = (t / d) * 100;
+        if (
+          !session.isLive &&
+          session.nextEpisode &&
+          !upNextDismissed &&
+          upNextCountdown === null &&
+          pct >= COMPLETION_THRESHOLD_PERCENT
+        ) {
+          setUpNextCountdown(settings.autoplayNext ? 5 : 0);
+        }
+      }
+    };
+    const onEnded = () => {
+      persistProgressNow();
+      if (session.nextEpisode && onPlayNextEpisode && settings.autoplayNext) {
+        onPlayNextEpisode(session.nextEpisode);
+      }
+    };
+
+    video.addEventListener('waiting', onWaiting);
+    video.addEventListener('playing', onPlaying);
+    video.addEventListener('canplay', onPlaying);
+    video.addEventListener('pause', onPause);
+    video.addEventListener('loadedmetadata', onLoadedMetadata);
+    video.addEventListener('timeupdate', onTimeUpdate);
+    video.addEventListener('ended', onEnded);
+
+    return () => {
+      video.removeEventListener('waiting', onWaiting);
+      video.removeEventListener('playing', onPlaying);
+      video.removeEventListener('canplay', onPlaying);
+      video.removeEventListener('pause', onPause);
+      video.removeEventListener('loadedmetadata', onLoadedMetadata);
+      video.removeEventListener('timeupdate', onTimeUpdate);
+      video.removeEventListener('ended', onEnded);
+    };
+  }, [
+    duration,
+    onPlayNextEpisode,
+    onSaveProgress,
+    persistProgressNow,
+    session.episodeId,
+    session.isLive,
+    session.mediaId,
+    session.nextEpisode,
+    settings.autoplayNext,
+    upNextCountdown,
+    upNextDismissed,
+  ]);
+
+  // Strict Firestick RAM cleanup when tab/app goes to background
+  useEffect(() => {
+    const onVisibility = () => {
+      if (document.hidden && videoRef.current) {
+        videoRef.current.pause();
+        persistProgressNow();
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => document.removeEventListener('visibilitychange', onVisibility);
+  }, [persistProgressNow]);
+
+  // Next Episode 5-second countdown timer
+  useEffect(() => {
+    if (upNextCountdown === null || upNextCountdown <= 0 || !session.nextEpisode) return;
+    const timer = window.setTimeout(() => {
+      if (upNextCountdown === 1) {
+        onPlayNextEpisode?.(session.nextEpisode!);
+      } else {
+        setUpNextCountdown((c) => (c !== null ? c - 1 : null));
+      }
+    }, 1000);
+    return () => window.clearTimeout(timer);
+  }, [onPlayNextEpisode, session.nextEpisode, upNextCountdown]);
+
+  // Initial focus + OSD timer
+  useEffect(() => {
+    playBtnRef.current?.focus();
+    wakeOsd();
+    return () => {
+      if (osdTimerRef.current) window.clearTimeout(osdTimerRef.current);
+      if (seekBadgeTimerRef.current) window.clearTimeout(seekBadgeTimerRef.current);
+    };
+  }, [wakeOsd]);
+
+  const togglePlayPause = useCallback(() => {
+    const video = videoRef.current;
+    if (!video) return;
+    wakeOsd();
+    if (video.paused) {
+      video.play().catch(() => {});
+    } else {
+      video.pause();
+    }
+  }, [wakeOsd]);
+
+  const seekBy = useCallback(
+    (deltaSec: number) => {
+      const video = videoRef.current;
+      if (!video || session.isLive) return;
+      wakeOsd();
+      const maxDur = Number.isFinite(video.duration) && video.duration > 0 ? video.duration : duration;
+      const nextTime = Math.max(0, Math.min(maxDur, video.currentTime + deltaSec));
+      video.currentTime = nextTime;
+      setCurrentTime(nextTime);
+      flashSeekBadge(
+        `${deltaSec > 0 ? `+${deltaSec}s` : `${deltaSec}s`} · ${formatTimecode(nextTime)}`
+      );
+    },
+    [duration, flashSeekBadge, session.isLive, wakeOsd]
+  );
+
+  const handleSelectQuality = (levelIndex: number) => {
+    setSelectedQuality(levelIndex);
+    if (hlsRef.current) {
+      hlsRef.current.currentLevel = levelIndex;
+    }
+    const found = qualityOptions.find((q) => q.levelIndex === levelIndex);
+    if (found) setActiveRenditionLabel(found.label);
+    setActiveDrawer(null);
+    wakeOsd();
+  };
+
+  const handleSelectAudio = (trackIndex: number) => {
+    setSelectedAudio(trackIndex);
+    if (hlsRef.current && hlsRef.current.audioTracks.length > trackIndex) {
+      hlsRef.current.audioTrack = trackIndex;
+    }
+    setActiveDrawer(null);
+    wakeOsd();
+  };
+
+  const handleSelectSubtitle = (mode: SubtitleMode) => {
+    setSubtitleMode(mode);
+    const video = videoRef.current;
+    if (video?.textTracks) {
+      for (let i = 0; i < video.textTracks.length; i++) {
+        video.textTracks[i].mode = mode === 'off' ? 'disabled' : 'showing';
+      }
+    }
+    setActiveDrawer(null);
+    wakeOsd();
+  };
+
+  const cycleAspectRatio = () => {
+    const idx = ASPECT_ORDER.indexOf(aspectMode);
+    const next = ASPECT_ORDER[(idx + 1) % ASPECT_ORDER.length];
+    setAspectMode(next);
+    flashSeekBadge(`Aspect Ratio · ${ASPECT_LABELS[next]}`);
+    wakeOsd();
+  };
+
+  // Full Fire TV Remote & Keyboard Controls
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      wakeOsd();
+
+      if (e.key === 'Escape' || e.key === 'Backspace' || e.key === 'BrowserBack') {
+        e.preventDefault();
+        if (activeDrawer !== null) {
+          setActiveDrawer(null);
+        } else {
+          handleExit();
+        }
+        return;
+      }
+
+      if (e.key === 'MediaPlayPause' || e.key === 'k' || (e.key === ' ' && activeDrawer === null)) {
+        const tag = (e.target as HTMLElement | null)?.tagName;
+        if (e.key === ' ' && tag === 'BUTTON') return;
+        e.preventDefault();
+        togglePlayPause();
+      } else if (e.key === 'MediaPlay') {
+        e.preventDefault();
+        videoRef.current?.play().catch(() => {});
+      } else if (e.key === 'MediaPause') {
+        e.preventDefault();
+        videoRef.current?.pause();
+      } else if (e.key === 'MediaRewind' || e.key === 'j') {
+        e.preventDefault();
+        seekBy(-10);
+      } else if (e.key === 'MediaFastForward' || e.key === 'l') {
+        e.preventDefault();
+        seekBy(10);
+      } else if (e.key === 'ArrowLeft' && activeDrawer === null) {
+        e.preventDefault();
+        seekBy(-10);
+      } else if (e.key === 'ArrowRight' && activeDrawer === null) {
+        e.preventDefault();
+        seekBy(10);
+      } else if (e.key === 'm') {
+        e.preventDefault();
+        setMuted((m) => {
+          if (videoRef.current) videoRef.current.muted = !m;
+          return !m;
+        });
+      } else if (e.key === 'c') {
+        e.preventDefault();
+        setSubtitleMode((s) => (s === 'off' ? 'en' : 'off'));
+      }
+    };
+
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [activeDrawer, handleExit, seekBy, togglePlayPause, wakeOsd]);
+
+  const progressPercent =
+    session.isLive
+      ? 100
+      : duration > 0
+        ? Math.min(100, Math.max(0, (currentTime / duration) * 100))
+        : 0;
+
+  const videoAspectClass =
+    aspectMode === 'fill'
+      ? 'h-full w-full object-cover'
+      : aspectMode === 'stretch'
+        ? 'h-full w-full object-fill'
+        : aspectMode === '16:9'
+          ? 'mx-auto my-auto aspect-video max-h-full w-full object-cover'
+          : 'h-full w-full object-contain';
+
+  const activeCaptionText =
+    subtitleMode === 'off'
+      ? null
+      : SAMPLE_CAPTIONS[subtitleMode][Math.floor(currentTime / 6) % 3];
+
+  return (
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-label={`Playing ${session.title}`}
+      onMouseMove={wakeOsd}
+      onClick={wakeOsd}
+      className="fixed inset-0 z-50 flex flex-col justify-between bg-black text-on-surface"
+    >
+      {/* Hardware-Accelerated Video Surface */}
+      <div className="pointer-events-none absolute inset-0 flex items-center justify-center overflow-hidden bg-black">
+        <video
+          ref={videoRef}
+          poster={session.image}
+          playsInline
+          muted={muted}
+          preload="auto"
+          className={videoAspectClass}
+        />
+        <div
+          className={`absolute inset-0 bg-gradient-to-t from-surface/95 via-surface/25 to-surface/80 transition-opacity duration-200 ${
+            osdVisible || Boolean(streamError) ? 'opacity-100' : 'opacity-0'
+          }`}
+        />
+      </div>
+
+      {/* Live Buffering Spinner (ONLY shown while actively buffering) */}
+      {isBuffering && !streamError && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="pointer-events-none absolute inset-0 z-20 flex flex-col items-center justify-center gap-4"
+        >
+          <div className="h-14 w-14 animate-spin rounded-full border-4 border-surface-container-high border-t-primary" />
+          {statusNote && (
+            <span className="rounded-full border border-outline bg-surface-container/90 px-5 py-2 font-label text-base font-semibold text-on-surface backdrop-blur-md">
+              {statusNote}
+            </span>
+          )}
+        </div>
+      )}
+
+      {/* Transient Seek / Aspect Feedback Badge */}
+      {seekBadge && !streamError && (
+        <div className="pointer-events-none absolute top-1/2 left-1/2 z-30 -translate-x-1/2 -translate-y-1/2 rounded-full border border-primary/60 bg-surface-container/95 px-7 py-3 font-headline text-2xl font-bold text-on-surface shadow-2xl tabular-nums backdrop-blur-xl">
+          {seekBadge}
+        </div>
+      )}
+
+      {/* Friendly Plain-English Stream Error Overlay */}
+      {streamError && (
+        <div
+          role="alert"
+          className="absolute inset-0 z-30 flex items-center justify-center bg-surface/90 p-6 backdrop-blur-md"
+        >
+          <div className="flex max-w-xl flex-col items-center gap-5 rounded-2xl border border-outline bg-surface-container p-8 text-center shadow-2xl">
+            <h2 className="font-headline text-[28px] font-bold text-on-surface">
+              Stream Unavailable
+            </h2>
+            <p className="font-body text-lg text-on-surface-variant">{streamError}</p>
+            <div className="flex flex-wrap items-center justify-center gap-4 pt-2">
+              <button
+                ref={retryBtnRef}
+                type="button"
+                onClick={handleRetry}
+                className="inline-flex cursor-pointer items-center gap-2.5 rounded-full bg-primary px-7 py-3 font-body text-lg font-semibold text-on-primary shadow-xl transition-transform hover:scale-105 focus:outline-none focus-visible:ring-4 focus-visible:ring-primary/50"
+              >
+                <RefreshCw className="h-5 w-5" aria-hidden="true" />
+                <span>Retry</span>
+              </button>
+              {session.sources.length > 1 && (
+                <button
+                  type="button"
+                  onClick={handleSwitchSource}
+                  className="inline-flex cursor-pointer items-center gap-2.5 rounded-full border border-outline bg-secondary px-7 py-3 font-body text-lg font-semibold text-on-secondary transition-transform hover:scale-105 focus:outline-none focus-visible:ring-2 focus-visible:ring-primary"
+                >
+                  <span>Switch Source</span>
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={handleExit}
+                className="inline-flex cursor-pointer items-center gap-2 rounded-full border border-outline bg-surface-container-low px-6 py-3 font-body text-lg font-semibold text-on-surface-variant hover:text-on-surface focus:outline-none focus-visible:ring-2 focus-visible:ring-primary"
+              >
+                <span>Back</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Closed Captions / Subtitles Banner */}
+      {activeCaptionText && !streamError && (
+        <div
+          className={`pointer-events-none fixed inset-x-0 z-20 flex justify-center px-8 transition-all duration-200 ${
+            osdVisible ? 'bottom-52 lg:bottom-56' : 'bottom-12'
+          }`}
+        >
+          <span className="max-w-3xl rounded-xl bg-black/80 px-5 py-2.5 text-center font-body text-xl font-medium text-white shadow-lg lg:text-2xl">
+            {activeCaptionText}
+          </span>
+        </div>
+      )}
+
+      {/* Up Next Auto-Play Countdown Card */}
+      {upNextCountdown !== null && session.nextEpisode && !streamError && (
+        <aside
+          aria-label="Up Next Episode"
+          className="fixed right-8 bottom-48 z-30 flex w-[360px] flex-col gap-4 rounded-2xl border-2 border-primary bg-surface-container/95 p-5 shadow-2xl backdrop-blur-xl lg:right-20 lg:bottom-52"
+        >
+          <div className="flex items-center justify-between gap-2">
+            <span className="font-label text-xs font-bold tracking-wider text-primary uppercase">
+              {upNextCountdown > 0 ? `Up Next in ${upNextCountdown}s` : 'Up Next'}
+            </span>
+            <span className="font-label text-xs font-semibold text-on-surface-variant">
+              {session.nextEpisode.label}
+            </span>
+          </div>
+          <div className="flex items-center gap-3.5">
+            <img
+              src={session.nextEpisode.image}
+              alt={session.nextEpisode.title}
+              referrerPolicy="no-referrer"
+              className="h-16 w-28 shrink-0 rounded-lg object-cover"
+            />
+            <div className="min-w-0">
+              <div className="truncate font-headline text-lg font-semibold text-on-surface">
+                {session.nextEpisode.title}
+              </div>
+              <div className="font-body text-sm text-on-surface-variant">
+                {session.nextEpisode.duration}
+              </div>
+            </div>
+          </div>
+          <div className="flex items-center gap-3">
+            <button
+              type="button"
+              onClick={() => onPlayNextEpisode?.(session.nextEpisode!)}
+              className="inline-flex flex-1 cursor-pointer items-center justify-center gap-2 rounded-full bg-primary py-2.5 font-label text-sm font-semibold text-on-primary focus:outline-none focus-visible:ring-2 focus-visible:ring-primary"
+            >
+              <SkipForward className="h-4 w-4" aria-hidden="true" />
+              <span>Play Next Now</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setUpNextCountdown(null);
+                setUpNextDismissed(true);
+              }}
+              className="cursor-pointer rounded-full border border-outline bg-surface-container-high px-4 py-2.5 font-label text-sm font-semibold text-on-surface-variant hover:text-on-surface focus:outline-none focus-visible:ring-2 focus-visible:ring-primary"
+            >
+              Cancel
+            </button>
+          </div>
+        </aside>
+      )}
+
+      {/* Top OSD Bar */}
+      <div
+        className={`relative z-20 flex items-center justify-between gap-4 px-8 py-6 transition-opacity duration-200 lg:px-20 lg:py-10 ${
+          osdVisible ? 'opacity-100' : 'pointer-events-none opacity-0'
+        }`}
+      >
+        <button
+          type="button"
+          onClick={handleExit}
+          className="inline-flex cursor-pointer items-center gap-2.5 rounded-full border border-outline bg-surface-container/90 px-6 py-2.5 font-body text-lg font-semibold text-on-surface backdrop-blur-md transition-transform duration-150 hover:scale-105 focus:outline-none focus-visible:ring-2 focus-visible:ring-primary"
+        >
+          <ArrowLeft className="h-5 w-5" aria-hidden="true" />
+          <span>Back</span>
+        </button>
+
+        <div className="flex flex-wrap items-center gap-3">
+          {session.isLive && (
+            <span className="inline-flex items-center gap-2 rounded-full border border-outline bg-surface-container/90 px-4 py-1.5 font-label text-sm font-semibold text-on-surface">
+              <span className="h-2.5 w-2.5 rounded-full bg-live" aria-hidden="true" />
+              LIVE
+            </span>
+          )}
+          <span className="rounded-md border border-outline bg-surface-container-high/90 px-3 py-1.5 font-label text-sm font-semibold text-primary">
+            {activeRenditionLabel}
+          </span>
+          {session.sources.length > 1 && (
+            <button
+              type="button"
+              onClick={handleSwitchSource}
+              className="cursor-pointer rounded-full border border-outline bg-surface-container/90 px-4 py-1.5 font-label text-sm font-semibold text-on-surface-variant hover:border-primary hover:text-on-surface focus:outline-none focus-visible:ring-2 focus-visible:ring-primary"
+            >
+              Source {sourceIndex + 1}/{session.sources.length}
+            </button>
+          )}
+        </div>
+      </div>
+
+      {/* Bottom OSD Controls + Track Drawers */}
+      <div
+        className={`relative z-20 flex flex-col gap-4 px-8 py-7 transition-opacity duration-200 lg:px-20 lg:py-10 ${
+          osdVisible ? 'opacity-100' : 'pointer-events-none opacity-0'
+        }`}
+      >
+        {/* Contextual Track Selector Drawer (Quality / Audio / Subtitles) */}
+        {activeDrawer && (
+          <div className="self-end rounded-2xl border border-outline bg-surface-container/95 p-4 shadow-2xl backdrop-blur-xl">
+            <div className="mb-3 font-label text-sm font-semibold text-on-surface-variant uppercase">
+              {activeDrawer === 'quality'
+                ? 'Video Quality'
+                : activeDrawer === 'audio'
+                  ? 'Audio Track'
+                  : 'Subtitles & Captions'}
+            </div>
+            <div className="flex flex-wrap gap-2">
+              {activeDrawer === 'quality' &&
+                qualityOptions.map((opt) => (
+                  <button
+                    key={opt.levelIndex}
+                    type="button"
+                    onClick={() => handleSelectQuality(opt.levelIndex)}
+                    className={`cursor-pointer rounded-full px-4 py-2 font-label text-sm font-semibold focus:outline-none focus-visible:ring-2 focus-visible:ring-primary ${
+                      selectedQuality === opt.levelIndex
+                        ? 'bg-primary text-on-primary'
+                        : 'border border-outline bg-surface-container-low text-on-surface hover:border-primary'
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+
+              {activeDrawer === 'audio' &&
+                audioOptions.map((opt) => (
+                  <button
+                    key={opt.trackIndex}
+                    type="button"
+                    onClick={() => handleSelectAudio(opt.trackIndex)}
+                    className={`cursor-pointer rounded-full px-4 py-2 font-label text-sm font-semibold focus:outline-none focus-visible:ring-2 focus-visible:ring-primary ${
+                      selectedAudio === opt.trackIndex
+                        ? 'bg-primary text-on-primary'
+                        : 'border border-outline bg-surface-container-low text-on-surface hover:border-primary'
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+
+              {activeDrawer === 'subtitles' &&
+                ([
+                  { id: 'off', label: 'Off' },
+                  { id: 'en', label: 'English CC' },
+                  { id: 'es', label: 'Español' },
+                ] as const).map((opt) => (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    onClick={() => handleSelectSubtitle(opt.id)}
+                    className={`cursor-pointer rounded-full px-4 py-2 font-label text-sm font-semibold focus:outline-none focus-visible:ring-2 focus-visible:ring-primary ${
+                      subtitleMode === opt.id
+                        ? 'bg-primary text-on-primary'
+                        : 'border border-outline bg-surface-container-low text-on-surface hover:border-primary'
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+            </div>
+          </div>
+        )}
+
+        <div className="flex flex-col gap-1">
+          <h2 className="font-display text-[28px] font-bold text-on-surface lg:text-[40px]">
+            {session.title}
+          </h2>
+          <p className="font-body text-base text-on-surface-variant lg:text-lg">
+            {session.subtitle}
+          </p>
+        </div>
+
+        {/* Interactive Scrubber with Buffered Range */}
+        <div className="flex items-center gap-4">
+          <span className="w-16 font-label text-sm font-semibold text-on-surface tabular-nums">
+            {session.isLive ? 'LIVE' : formatTimecode(currentTime)}
+          </span>
+          <div
+            role="slider"
+            tabIndex={session.isLive ? -1 : 0}
+            aria-label="Playback position"
+            aria-valuemin={0}
+            aria-valuemax={Math.round(duration)}
+            aria-valuenow={Math.round(currentTime)}
+            onClick={(e) => {
+              if (session.isLive || !videoRef.current || duration <= 0) return;
+              const rect = e.currentTarget.getBoundingClientRect();
+              const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+              const nextTime = ratio * duration;
+              videoRef.current.currentTime = nextTime;
+              setCurrentTime(nextTime);
+              flashSeekBadge(formatTimecode(nextTime));
+            }}
+            className="relative h-2.5 flex-1 cursor-pointer overflow-hidden rounded-full bg-surface-container-high focus:outline-none focus-visible:ring-2 focus-visible:ring-primary"
+          >
+            {!session.isLive && (
+              <div
+                className="absolute inset-y-0 left-0 bg-white/20"
+                style={{ width: `${bufferedPercent}%` }}
+              />
+            )}
+            <div
+              className="relative h-full rounded-full bg-primary transition-[width] duration-150"
+              style={{ width: `${progressPercent}%` }}
+            />
+          </div>
+          <span className="w-16 text-right font-label text-sm font-semibold text-on-surface-variant tabular-nums">
+            {session.isLive ? 'LIVE' : formatTimecode(duration)}
+          </span>
+        </div>
+
+        {/* Transport & Track Controls */}
+        <div className="flex flex-wrap items-center justify-between gap-4">
+          <div className="flex flex-wrap items-center gap-2.5">
+            {!session.isLive && (
+              <>
+                <button
+                  type="button"
+                  onClick={() => seekBy(-30)}
+                  aria-label="Rewind 30 seconds"
+                  className="inline-flex h-12 cursor-pointer items-center gap-1 rounded-full border border-outline bg-surface-container/90 px-4 font-label text-sm font-semibold text-on-surface transition-transform hover:scale-105 focus:outline-none focus-visible:ring-2 focus-visible:ring-primary"
+                >
+                  <Rewind className="h-4 w-4" aria-hidden="true" />
+                  <span>30s</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => seekBy(-10)}
+                  aria-label="Rewind 10 seconds"
+                  className="inline-flex h-12 cursor-pointer items-center gap-1 rounded-full border border-outline bg-surface-container/90 px-4 font-label text-sm font-semibold text-on-surface transition-transform hover:scale-105 focus:outline-none focus-visible:ring-2 focus-visible:ring-primary"
+                >
+                  <Rewind className="h-4 w-4" aria-hidden="true" />
+                  <span>10s</span>
+                </button>
+              </>
+            )}
+
+            <button
+              ref={playBtnRef}
+              type="button"
+              onClick={togglePlayPause}
+              aria-label={isPlaying ? 'Pause' : 'Play'}
+              className="inline-flex h-14 cursor-pointer items-center gap-2.5 rounded-full bg-primary px-8 font-body text-lg font-semibold text-on-primary shadow-xl transition-transform hover:scale-105 focus:outline-none focus-visible:ring-4 focus-visible:ring-primary/50"
+            >
+              {isPlaying ? (
+                <>
+                  <Pause className="h-5 w-5 fill-current" aria-hidden="true" />
+                  <span>Pause</span>
+                </>
+              ) : (
+                <>
+                  <Play className="h-5 w-5 fill-current" aria-hidden="true" />
+                  <span>Resume</span>
+                </>
+              )}
+            </button>
+
+            {!session.isLive && (
+              <>
+                <button
+                  type="button"
+                  onClick={() => seekBy(10)}
+                  aria-label="Fast forward 10 seconds"
+                  className="inline-flex h-12 cursor-pointer items-center gap-1 rounded-full border border-outline bg-surface-container/90 px-4 font-label text-sm font-semibold text-on-surface transition-transform hover:scale-105 focus:outline-none focus-visible:ring-2 focus-visible:ring-primary"
+                >
+                  <span>10s</span>
+                  <FastForward className="h-4 w-4" aria-hidden="true" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => seekBy(30)}
+                  aria-label="Fast forward 30 seconds"
+                  className="inline-flex h-12 cursor-pointer items-center gap-1 rounded-full border border-outline bg-surface-container/90 px-4 font-label text-sm font-semibold text-on-surface transition-transform hover:scale-105 focus:outline-none focus-visible:ring-2 focus-visible:ring-primary"
+                >
+                  <span>30s</span>
+                  <FastForward className="h-4 w-4" aria-hidden="true" />
+                </button>
+              </>
+            )}
+
+            {session.nextEpisode && onPlayNextEpisode && (
+              <button
+                type="button"
+                onClick={() => onPlayNextEpisode(session.nextEpisode!)}
+                className="inline-flex h-12 cursor-pointer items-center gap-2 rounded-full border border-outline bg-surface-container/90 px-5 font-label text-sm font-semibold text-on-surface transition-colors hover:border-primary focus:outline-none focus-visible:ring-2 focus-visible:ring-primary"
+              >
+                <SkipForward className="h-4 w-4" aria-hidden="true" />
+                <span>Next Episode</span>
+              </button>
+            )}
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2.5">
+            <button
+              type="button"
+              onClick={() =>
+                setActiveDrawer((d) => (d === 'quality' ? null : 'quality'))
+              }
+              className={`inline-flex h-12 cursor-pointer items-center gap-2 rounded-full border px-4 font-label text-sm font-semibold transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-primary ${
+                activeDrawer === 'quality'
+                  ? 'border-primary bg-primary/15 text-primary'
+                  : 'border-outline bg-surface-container/90 text-on-surface'
+              }`}
+            >
+              <Settings2 className="h-4 w-4" aria-hidden="true" />
+              <span>
+                {selectedQuality === -1 ? `Auto (${activeRenditionLabel})` : activeRenditionLabel}
+              </span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setActiveDrawer((d) => (d === 'audio' ? null : 'audio'))}
+              className={`inline-flex h-12 cursor-pointer items-center gap-2 rounded-full border px-4 font-label text-sm font-semibold transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-primary ${
+                activeDrawer === 'audio'
+                  ? 'border-primary bg-primary/15 text-primary'
+                  : 'border-outline bg-surface-container/90 text-on-surface'
+              }`}
+            >
+              <Volume2 className="h-4 w-4" aria-hidden="true" />
+              <span>Audio</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() =>
+                setActiveDrawer((d) => (d === 'subtitles' ? null : 'subtitles'))
+              }
+              className={`inline-flex h-12 cursor-pointer items-center gap-2 rounded-full border px-4 font-label text-sm font-semibold transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-primary ${
+                subtitleMode !== 'off' || activeDrawer === 'subtitles'
+                  ? 'border-primary bg-primary/15 text-primary'
+                  : 'border-outline bg-surface-container/90 text-on-surface'
+              }`}
+            >
+              <Subtitles className="h-4 w-4" aria-hidden="true" />
+              <span>{subtitleMode === 'off' ? 'CC Off' : subtitleMode.toUpperCase()}</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={cycleAspectRatio}
+              aria-label={`Aspect ratio ${ASPECT_LABELS[aspectMode]}`}
+              className="inline-flex h-12 cursor-pointer items-center gap-2 rounded-full border border-outline bg-surface-container/90 px-4 font-label text-sm font-semibold text-on-surface transition-colors hover:border-primary focus:outline-none focus-visible:ring-2 focus-visible:ring-primary"
+            >
+              <Maximize2 className="h-4 w-4" aria-hidden="true" />
+              <span>{ASPECT_LABELS[aspectMode]}</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                setMuted((m) => {
+                  if (videoRef.current) videoRef.current.muted = !m;
+                  return !m;
+                });
+              }}
+              aria-label={muted ? 'Unmute audio' : 'Mute audio'}
+              className="inline-flex h-12 w-12 cursor-pointer items-center justify-center rounded-full border border-outline bg-surface-container/90 text-on-surface transition-colors hover:border-primary focus:outline-none focus-visible:ring-2 focus-visible:ring-primary"
+            >
+              {muted ? (
+                <VolumeX className="h-5 w-5 text-on-surface-variant" aria-hidden="true" />
+              ) : (
+                <Volume2 className="h-5 w-5" aria-hidden="true" />
+              )}
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
