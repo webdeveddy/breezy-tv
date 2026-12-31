@@ -41,9 +41,6 @@ jobs:
           distribution: 'temurin'
           java-version: '17'
 
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
-
       - name: Wrap dist/ with Capacitor 6 for Amazon Fire TV
         run: |
           npm install --no-save @capacitor/core@6.2.1 @capacitor/cli@6.2.1 @capacitor/android@6.2.1
@@ -51,6 +48,7 @@ jobs:
           npx cap init "Breezy TV" "tv.breezy.app" --web-dir=dist
           npx cap add android
           npx cap sync android
+          echo "sdk.dir=${ANDROID_HOME:-/usr/local/lib/android/sdk}" > android/local.properties
           node -e '
             const fs = require("fs");
             const p = "android/app/src/main/AndroidManifest.xml";
