@@ -100,6 +100,9 @@ export interface LiveChannel {
 
 export interface SettingsState {
   hdrStreaming: boolean;
+  autoResolution: boolean;
+  autoAspectRatio: boolean;
+  autoStreamSpeed: boolean;
   autoplayNext: boolean;
   matchFrameRate: boolean;
   dolbyAtmos: boolean;
@@ -673,6 +676,9 @@ export const DEFAULT_FAVORITE_IDS = [
 
 export const DEFAULT_SETTINGS: SettingsState = {
   hdrStreaming: true,
+  autoResolution: true,
+  autoAspectRatio: true,
+  autoStreamSpeed: true,
   autoplayNext: true,
   matchFrameRate: false,
   dolbyAtmos: true,

@@ -1,7 +1,16 @@
 import { useEffect, useState } from 'react';
-import { GitBranch, Radio, SlidersHorizontal, User } from 'lucide-react';
+import { GitBranch, Radio, RefreshCw, SlidersHorizontal, User } from 'lucide-react';
 import type { SettingsState } from '../data/catalog';
 import type { CustomPlaylistSource } from '../data/defaultSources';
+import {
+  computeAdaptiveStreamDecision,
+  detectDeviceDisplayProfile,
+  probeConnectionSpeed,
+  readInitialNetworkProfile,
+  subscribeDeviceAndNetworkChanges,
+  type DeviceDisplayProfile,
+  type NetworkSpeedProfile,
+} from '../services/adaptiveDisplayEngine';
 import type {
   EpgFeedStatus,
   SourceLoadStatus,
@@ -115,10 +124,53 @@ export function SettingsView({
 }: SettingsViewProps) {
   const [activeTab, setActiveTab] = useState<SettingsTab>(initialTab);
   const [cacheCleared, setCacheCleared] = useState(false);
+  const [displayProfile, setDisplayProfile] = useState<DeviceDisplayProfile>(() =>
+    detectDeviceDisplayProfile()
+  );
+  const [networkProfile, setNetworkProfile] = useState<NetworkSpeedProfile>(() =>
+    readInitialNetworkProfile()
+  );
+  const [probingSpeed, setProbingSpeed] = useState(false);
 
   useEffect(() => {
     setActiveTab(initialTab);
   }, [initialTab]);
+
+  useEffect(() => {
+    let mounted = true;
+    probeConnectionSpeed().then((probed) => {
+      if (mounted) setNetworkProfile(probed);
+    });
+    const unsub = subscribeDeviceAndNetworkChanges(
+      (nextDisplay) => setDisplayProfile(nextDisplay),
+      (nextNet) => setNetworkProfile(nextNet)
+    );
+    return () => {
+      mounted = false;
+      unsub();
+    };
+  }, []);
+
+  const handleRedetectDevice = async () => {
+    setProbingSpeed(true);
+    setDisplayProfile(detectDeviceDisplayProfile());
+    try {
+      const probed = await probeConnectionSpeed();
+      setNetworkProfile(probed);
+    } finally {
+      setProbingSpeed(false);
+    }
+  };
+
+  const adaptivePreview = computeAdaptiveStreamDecision({
+    display: displayProfile,
+    network: networkProfile,
+    videoWidth: 1920,
+    videoHeight: 1080,
+    autoResolution: settings.autoResolution,
+    autoStreamSpeed: settings.autoStreamSpeed,
+    hdrStreaming: settings.hdrStreaming,
+  });
 
   return (
     <div className="flex max-w-5xl flex-1 min-w-0 flex-col gap-8">
@@ -135,8 +187,9 @@ export function SettingsView({
             <h1 className="font-headline text-[28px] font-bold text-on-surface lg:text-[32px]">
               Living Room TV
             </h1>
-            <span className="font-body text-base text-on-surface-variant">
-              Breezy Ultra 4K · Fire TV Stick 4K Max
+            <span className="font-body text-base text-on-surface-variant tabular-nums">
+              {displayProfile.deviceClass} · {displayProfile.resolutionLabel} ·{' '}
+              {displayProfile.aspectLabel} · {networkProfile.mbps.toFixed(1)} Mbps
             </span>
           </div>
         </div>
@@ -183,18 +236,59 @@ export function SettingsView({
               aria-labelledby="playback-heading"
               className="flex flex-col gap-4 rounded-2xl border border-outline bg-surface-container p-6 lg:p-7"
             >
-              <h2
-                id="playback-heading"
-                className="font-headline text-[24px] font-semibold text-on-surface"
-              >
-                Playback &amp; Video
-              </h2>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h2
+                  id="playback-heading"
+                  className="font-headline text-[24px] font-semibold text-on-surface"
+                >
+                  Playback &amp; Video
+                </h2>
+                <button
+                  type="button"
+                  onClick={handleRedetectDevice}
+                  disabled={probingSpeed}
+                  className="inline-flex cursor-pointer items-center gap-1.5 rounded-full border border-outline bg-surface-container-low px-3.5 py-1.5 font-label text-xs font-semibold text-primary hover:border-primary focus:outline-none focus-visible:ring-2 focus-visible:ring-primary disabled:opacity-60"
+                >
+                  <RefreshCw
+                    className={`h-3.5 w-3.5 ${probingSpeed ? 'animate-spin' : ''}`}
+                    aria-hidden="true"
+                  />
+                  <span>{probingSpeed ? 'Testing...' : 'Re-detect'}</span>
+                </button>
+              </div>
+
+              <div className="rounded-xl border border-primary/35 bg-primary/10 px-4 py-3 font-body text-sm text-on-surface tabular-nums">
+                Detected{' '}
+                <strong className="text-primary">
+                  {displayProfile.resolutionLabel} ({displayProfile.aspectLabel})
+                </strong>{' '}
+                at <strong className="text-primary">{networkProfile.mbps.toFixed(1)} Mbps</strong> →
+                Target stream <strong className="text-primary">{adaptivePreview.targetLabel}</strong>
+              </div>
 
               <SettingToggleRow
-                title="4K HDR10+ Streaming"
-                description="Prioritize highest available bitrate"
-                enabled={settings.hdrStreaming}
+                title="Auto-Adjust Resolution"
+                description={`Match stream cap to your ${displayProfile.resolutionLabel} screen`}
+                enabled={settings.autoResolution}
                 highlighted
+                onToggle={() => onToggleSetting('autoResolution')}
+              />
+              <SettingToggleRow
+                title="Auto-Adjust Aspect Ratio"
+                description={`Fit or fill streams cleanly for ${displayProfile.aspectLabel} without distortion`}
+                enabled={settings.autoAspectRatio}
+                onToggle={() => onToggleSetting('autoAspectRatio')}
+              />
+              <SettingToggleRow
+                title="Auto Stream Speed"
+                description={`Adapt bitrate & ${adaptivePreview.recommendedBufferSec}s buffer to live Wi-Fi speed`}
+                enabled={settings.autoStreamSpeed}
+                onToggle={() => onToggleSetting('autoStreamSpeed')}
+              />
+              <SettingToggleRow
+                title="4K HDR10+ Streaming"
+                description="Allow 4K HDR streams when screen & speed support it"
+                enabled={settings.hdrStreaming}
                 onToggle={() => onToggleSetting('hdrStreaming')}
               />
               <SettingToggleRow

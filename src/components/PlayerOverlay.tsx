@@ -21,6 +21,18 @@ import {
   buildAndroidExternalPlayerIntent,
   type ExternalPlayerTarget,
 } from '../services/githubUpdaterClient';
+import {
+  buildNetworkSpeedProfile,
+  computeAdaptiveStreamDecision,
+  detectDeviceDisplayProfile,
+  findHlsAutoLevelCap,
+  probeConnectionSpeed,
+  readInitialNetworkProfile,
+  subscribeDeviceAndNetworkChanges,
+  type AspectMode,
+  type DeviceDisplayProfile,
+  type NetworkSpeedProfile,
+} from '../services/adaptiveDisplayEngine';
 import type { SettingsState, StreamSource } from '../data/catalog';
 import {
   COMPLETION_THRESHOLD_PERCENT,
@@ -66,7 +78,6 @@ interface PlayerOverlayProps {
   onClose: () => void;
 }
 
-type AspectMode = 'fit' | 'fill' | '16:9' | 'stretch';
 type SubtitleMode = 'off' | 'en' | 'es';
 type ActiveDrawer = null | 'quality' | 'audio' | 'subtitles' | 'external';
 
@@ -81,13 +92,14 @@ interface AudioOption {
 }
 
 const ASPECT_LABELS: Record<AspectMode, string> = {
+  auto: 'Auto',
   fit: 'Fit',
   fill: 'Fill',
   '16:9': '16:9',
   stretch: 'Stretch',
 };
 
-const ASPECT_ORDER: AspectMode[] = ['fit', 'fill', '16:9', 'stretch'];
+const ASPECT_ORDER: AspectMode[] = ['auto', 'fit', 'fill', '16:9', 'stretch'];
 
 const SAMPLE_CAPTIONS: Record<Exclude<SubtitleMode, 'off'>, string[]> = {
   en: [
@@ -154,12 +166,78 @@ export function PlayerOverlay({
   const [selectedAudio, setSelectedAudio] = useState<number>(0);
 
   const [subtitleMode, setSubtitleMode] = useState<SubtitleMode>('off');
-  const [aspectMode, setAspectMode] = useState<AspectMode>('fit');
+  const [aspectMode, setAspectMode] = useState<AspectMode>(
+    settings.autoAspectRatio ? 'auto' : 'fit'
+  );
+
+  // Auto-detected device screen & live internet speed telemetry
+  const [displayProfile, setDisplayProfile] = useState<DeviceDisplayProfile>(() =>
+    detectDeviceDisplayProfile()
+  );
+  const [networkProfile, setNetworkProfile] = useState<NetworkSpeedProfile>(() =>
+    readInitialNetworkProfile()
+  );
+  const [videoDims, setVideoDims] = useState<{ width: number; height: number }>({
+    width: 1920,
+    height: 1080,
+  });
+  const lastBandwidthUpdateRef = useRef<number>(0);
+
+  const adaptiveDecision = computeAdaptiveStreamDecision({
+    display: displayProfile,
+    network: networkProfile,
+    videoWidth: videoDims.width,
+    videoHeight: videoDims.height,
+    autoResolution: settings.autoResolution,
+    autoStreamSpeed: settings.autoStreamSpeed,
+    hdrStreaming: settings.hdrStreaming,
+  });
 
   const [upNextCountdown, setUpNextCountdown] = useState<number | null>(null);
   const [upNextDismissed, setUpNextDismissed] = useState(false);
 
   const currentSource = session.sources[sourceIndex] ?? session.sources[0];
+
+  // Subscribe to device viewport/orientation & network changes + initial speed probe
+  useEffect(() => {
+    let mounted = true;
+    probeConnectionSpeed().then((probed) => {
+      if (mounted) {
+        setNetworkProfile((prev) => (prev.source === 'hls-live' ? prev : probed));
+      }
+    });
+    const unsubscribe = subscribeDeviceAndNetworkChanges(
+      (nextDisplay) => setDisplayProfile(nextDisplay),
+      (nextNet) => setNetworkProfile(nextNet)
+    );
+    return () => {
+      mounted = false;
+      unsubscribe();
+    };
+  }, []);
+
+  // Dynamically apply resolution cap & adaptive buffer ceiling to live hls.js engine whenever speed/screen changes
+  useEffect(() => {
+    const hls = hlsRef.current;
+    if (!hls) return;
+
+    hls.config.maxBufferLength = adaptiveDecision.recommendedBufferSec;
+    hls.config.abrBandWidthFactor = adaptiveDecision.abrBandwidthFactor;
+
+    if (selectedQuality === -1 && (settings.autoResolution || settings.autoStreamSpeed || !settings.hdrStreaming)) {
+      hls.autoLevelCapping = findHlsAutoLevelCap(hls.levels, adaptiveDecision.targetMaxHeight);
+    } else if (selectedQuality === -1) {
+      hls.autoLevelCapping = -1;
+    }
+  }, [
+    adaptiveDecision.abrBandwidthFactor,
+    adaptiveDecision.recommendedBufferSec,
+    adaptiveDecision.targetMaxHeight,
+    selectedQuality,
+    settings.autoResolution,
+    settings.autoStreamSpeed,
+    settings.hdrStreaming,
+  ]);
 
   const wakeOsd = useCallback(() => {
     setOsdVisible(true);
@@ -341,7 +419,8 @@ export function PlayerOverlay({
         enableWorker: true,
         lowLatencyMode: Boolean(session.isLive),
         startLevel: -1,
-        maxBufferLength: 20,
+        capLevelToPlayerSize: settings.autoResolution,
+        maxBufferLength: adaptiveDecision.recommendedBufferSec,
         maxMaxBufferLength: 45,
         backBufferLength: 15,
         maxBufferHole: 0.5,
@@ -349,6 +428,7 @@ export function PlayerOverlay({
         manifestLoadingMaxRetry: 2,
         levelLoadingTimeOut: 8000,
         fragLoadingTimeOut: 10000,
+        abrBandWidthFactor: adaptiveDecision.abrBandwidthFactor,
         abrEwmaFastLive: 3.0,
         abrEwmaSlowLive: 9.0,
       });
@@ -375,6 +455,13 @@ export function PlayerOverlay({
             .map(([h, idx]) => ({ levelIndex: idx, label: `${h}p` }));
           setQualityOptions([{ levelIndex: -1, label: 'Auto' }, ...sorted]);
           setSelectedQuality(-1);
+
+          if (settings.autoResolution || settings.autoStreamSpeed || !settings.hdrStreaming) {
+            hls.autoLevelCapping = findHlsAutoLevelCap(
+              data.levels,
+              adaptiveDecision.targetMaxHeight
+            );
+          }
         }
 
         if (hls.audioTracks && hls.audioTracks.length > 0) {
@@ -389,6 +476,31 @@ export function PlayerOverlay({
 
         seekToResumeIfNeeded();
         attemptPlay();
+      });
+
+      // Measure real-time internet throughput from live HLS segment downloads (throttled to every 3s)
+      hls.on(Hls.Events.FRAG_LOADED, (_event, data) => {
+        if (cancelled) return;
+        const now = performance.now();
+        if (now - lastBandwidthUpdateRef.current < 3000) return;
+
+        let measuredBps = hls.bandwidthEstimate;
+        if (!Number.isFinite(measuredBps) || measuredBps <= 0) {
+          const loadedBytes = data.frag?.stats?.loaded ?? 0;
+          const loadMs = Math.max(
+            1,
+            (data.frag?.stats?.loading?.end ?? 0) - (data.frag?.stats?.loading?.start ?? 0)
+          );
+          if (loadedBytes > 0) {
+            measuredBps = (loadedBytes * 8 * 1000) / loadMs;
+          }
+        }
+
+        if (Number.isFinite(measuredBps) && measuredBps > 0) {
+          lastBandwidthUpdateRef.current = now;
+          const mbps = measuredBps / 1_000_000;
+          setNetworkProfile(buildNetworkSpeedProfile(mbps, 'hls-live'));
+        }
       });
 
       hls.on(Hls.Events.LEVEL_SWITCHED, (_event, data) => {
@@ -483,6 +595,14 @@ export function PlayerOverlay({
       if (Number.isFinite(video.duration) && video.duration > 0) {
         setDuration(video.duration);
       }
+      if (video.videoWidth > 0 && video.videoHeight > 0) {
+        setVideoDims({ width: video.videoWidth, height: video.videoHeight });
+      }
+    };
+    const onVideoResize = () => {
+      if (video.videoWidth > 0 && video.videoHeight > 0) {
+        setVideoDims({ width: video.videoWidth, height: video.videoHeight });
+      }
     };
     const onTimeUpdate = () => {
       const t = video.currentTime;
@@ -526,6 +646,7 @@ export function PlayerOverlay({
     video.addEventListener('canplay', onPlaying);
     video.addEventListener('pause', onPause);
     video.addEventListener('loadedmetadata', onLoadedMetadata);
+    video.addEventListener('resize', onVideoResize);
     video.addEventListener('timeupdate', onTimeUpdate);
     video.addEventListener('ended', onEnded);
 
@@ -535,6 +656,7 @@ export function PlayerOverlay({
       video.removeEventListener('canplay', onPlaying);
       video.removeEventListener('pause', onPause);
       video.removeEventListener('loadedmetadata', onLoadedMetadata);
+      video.removeEventListener('resize', onVideoResize);
       video.removeEventListener('timeupdate', onTimeUpdate);
       video.removeEventListener('ended', onEnded);
     };
@@ -617,6 +739,14 @@ export function PlayerOverlay({
   const handleSelectQuality = (levelIndex: number) => {
     setSelectedQuality(levelIndex);
     if (hlsRef.current) {
+      if (levelIndex === -1) {
+        hlsRef.current.autoLevelCapping =
+          settings.autoResolution || settings.autoStreamSpeed || !settings.hdrStreaming
+            ? findHlsAutoLevelCap(hlsRef.current.levels, adaptiveDecision.targetMaxHeight)
+            : -1;
+      } else {
+        hlsRef.current.autoLevelCapping = -1;
+      }
       hlsRef.current.currentLevel = levelIndex;
     }
     const found = qualityOptions.find((q) => q.levelIndex === levelIndex);
@@ -650,7 +780,11 @@ export function PlayerOverlay({
     const idx = ASPECT_ORDER.indexOf(aspectMode);
     const next = ASPECT_ORDER[(idx + 1) % ASPECT_ORDER.length];
     setAspectMode(next);
-    flashSeekBadge(`Aspect Ratio · ${ASPECT_LABELS[next]}`);
+    flashSeekBadge(
+      next === 'auto'
+        ? `Aspect Ratio · Auto (${adaptiveDecision.aspectReason})`
+        : `Aspect Ratio · ${ASPECT_LABELS[next]}`
+    );
     wakeOsd();
   };
 
@@ -740,12 +874,14 @@ export function PlayerOverlay({
         ? Math.min(100, Math.max(0, (currentTime / duration) * 100))
         : 0;
 
+  const effectiveAspect = aspectMode === 'auto' ? adaptiveDecision.resolvedAspectMode : aspectMode;
+
   const videoAspectClass =
-    aspectMode === 'fill'
+    effectiveAspect === 'fill'
       ? 'h-full w-full object-cover'
-      : aspectMode === 'stretch'
+      : effectiveAspect === 'stretch'
         ? 'h-full w-full object-fill'
-        : aspectMode === '16:9'
+        : effectiveAspect === '16:9'
           ? 'mx-auto my-auto aspect-video max-h-full w-full object-cover'
           : 'h-full w-full object-contain';
 
@@ -941,8 +1077,8 @@ export function PlayerOverlay({
               LIVE
             </span>
           )}
-          <span className="rounded-md border border-outline bg-surface-container-high/90 px-3 py-1.5 font-label text-sm font-semibold text-primary">
-            {activeRenditionLabel}
+          <span className="rounded-md border border-outline bg-surface-container-high/90 px-3 py-1.5 font-label text-sm font-semibold text-primary tabular-nums">
+            {activeRenditionLabel} · {networkProfile.mbps.toFixed(1)} Mbps
           </span>
           {session.sources.length > 1 && (
             <button
@@ -967,13 +1103,19 @@ export function PlayerOverlay({
           <div className="self-end rounded-2xl border border-outline bg-surface-container/95 p-4 shadow-2xl backdrop-blur-xl">
             <div className="mb-3 font-label text-sm font-semibold text-on-surface-variant uppercase">
               {activeDrawer === 'quality'
-                ? 'Video Quality'
+                ? `Video Quality · ${displayProfile.deviceClass} (${displayProfile.resolutionLabel}) · ${networkProfile.mbps.toFixed(1)} Mbps`
                 : activeDrawer === 'audio'
                   ? 'Audio Track'
                   : activeDrawer === 'external'
                     ? 'Open in External Player (Android TV ACTION_VIEW)'
                     : 'Subtitles & Captions'}
             </div>
+            {activeDrawer === 'quality' && (
+              <div className="mb-3 font-body text-xs text-primary">
+                Smart Auto cap: {adaptiveDecision.targetLabel} ({networkProfile.tierLabel}) · Buffer{' '}
+                {adaptiveDecision.recommendedBufferSec}s
+              </div>
+            )}
             <div className="flex flex-wrap gap-2">
               {activeDrawer === 'quality' &&
                 qualityOptions.map((opt) => (
@@ -987,7 +1129,9 @@ export function PlayerOverlay({
                         : 'border border-outline bg-surface-container-low text-on-surface hover:border-primary'
                     }`}
                   >
-                    {opt.label}
+                    {opt.levelIndex === -1
+                      ? `Auto (${adaptiveDecision.targetLabel})`
+                      : opt.label}
                   </button>
                 ))}
 
@@ -1232,11 +1376,19 @@ export function PlayerOverlay({
             <button
               type="button"
               onClick={cycleAspectRatio}
-              aria-label={`Aspect ratio ${ASPECT_LABELS[aspectMode]}`}
+              aria-label={`Aspect ratio ${
+                aspectMode === 'auto'
+                  ? `Auto ${ASPECT_LABELS[adaptiveDecision.resolvedAspectMode]}`
+                  : ASPECT_LABELS[aspectMode]
+              }`}
               className="inline-flex h-12 cursor-pointer items-center gap-2 rounded-full border border-outline bg-surface-container/90 px-4 font-label text-sm font-semibold text-on-surface transition-colors hover:border-primary focus:outline-none focus-visible:ring-2 focus-visible:ring-primary"
             >
               <Maximize2 className="h-4 w-4" aria-hidden="true" />
-              <span>{ASPECT_LABELS[aspectMode]}</span>
+              <span>
+                {aspectMode === 'auto'
+                  ? `Auto (${ASPECT_LABELS[adaptiveDecision.resolvedAspectMode]})`
+                  : ASPECT_LABELS[aspectMode]}
+              </span>
             </button>
 
             <button
