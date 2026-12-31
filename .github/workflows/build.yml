@@ -1,0 +1,95 @@
+name: Build Breezy TV (Web + Fire TV APK)
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-package:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Install dependencies
+        run: npm install
+
+      - name: Type-check web & server
+        run: |
+          npm run lint
+          npx tsc --noEmit --strict --target ES2022 --module ESNext --moduleResolution bundler --allowImportingTsExtensions --skipLibCheck server.ts
+
+      - name: Build production web bundle
+        run: npm run build
+
+      - name: Set up Java 17 (for Fire TV / Android APK)
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Wrap dist/ with Capacitor for Amazon Fire TV
+        run: |
+          npm install --no-save @capacitor/core @capacitor/cli @capacitor/android
+          npx cap init "Breezy TV" "tv.breezy.app" --web-dir=dist
+          npx cap add android
+          npx cap sync android
+          node -e '
+            const fs = require("fs");
+            const p = "android/app/src/main/AndroidManifest.xml";
+            let xml = fs.readFileSync(p, "utf8");
+            if (!xml.includes("REQUEST_INSTALL_PACKAGES")) {
+              xml = xml.replace("<uses-permission android:name=\"android.permission.INTERNET\" />",
+                "<uses-permission android:name=\"android.permission.INTERNET\" />\n    <uses-permission android:name=\"android.permission.REQUEST_INSTALL_PACKAGES\" />\n    <uses-feature android:name=\"android.software.leanback\" android:required=\"false\" />\n    <uses-feature android:name=\"android.hardware.touchscreen\" android:required=\"false\" />");
+            }
+            if (!xml.includes("LEANBACK_LAUNCHER")) {
+              xml = xml.replace("android.intent.category.LAUNCHER\" />",
+                "android.intent.category.LAUNCHER\" />\n                <category android:name=\"android.intent.category.LEANBACK_LAUNCHER\" />");
+            }
+            fs.writeFileSync(p, xml, "utf8");
+          '
+
+      - name: Compile Fire TV APK
+        working-directory: android
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleDebug
+
+      - name: Prepare APK & SHA-256 Checksum
+        run: |
+          mkdir -p release-artifacts
+          cp android/app/build/outputs/apk/debug/app-debug.apk release-artifacts/breezy-tv-firetv.apk
+          (cd release-artifacts && sha256sum breezy-tv-firetv.apk > SHA256SUMS.txt)
+          cat release-artifacts/SHA256SUMS.txt
+
+      - name: Upload Fire TV APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: breezy-tv-firetv-apk
+          path: |
+            release-artifacts/breezy-tv-firetv.apk
+            release-artifacts/SHA256SUMS.txt
+
+      - name: Publish GitHub Release on version tags (v*)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            release-artifacts/breezy-tv-firetv.apk
+            release-artifacts/SHA256SUMS.txt
+          generate_release_notes: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
