@@ -27,14 +27,17 @@ import {
   loadCachedPlaylistEntriesWithMeta,
   loadRegistryConfig,
   mergeChannelsWithEpg,
+  saveCachedPlaylistEntries,
   saveRegistryConfig,
   syncAllActivePlaylists,
+  syncSingleSourceOnDemand,
   syncXmltvEpgForChannels,
   type EpgFeedStatus,
   type EpgProgrammeItem,
   type SourceLoadStatus,
   type SourceRegistryConfig,
 } from './services/sourceRegistry';
+import { DEFAULT_SOURCES_REGISTRY } from './data/defaultSources';
 import type { ParsedM3uEntry } from './services/m3uParser';
 import { runSmartCatalogSearch } from './services/smartSearchEngine';
 import {
@@ -167,6 +170,10 @@ export default function App() {
   const lastBackPressRef = useRef<number>(0);
   const wasStreamingRef = useRef<boolean>(false);
   const mainRef = useRef<HTMLElement | null>(null);
+  const parsedEntriesRef = useRef<ParsedM3uEntry[]>(parsedEntries);
+  parsedEntriesRef.current = parsedEntries;
+  const sourceConfigRef = useRef<SourceRegistryConfig>(sourceConfig);
+  sourceConfigRef.current = sourceConfig;
 
   const showToast = useCallback((message: string) => {
     setToast(message);
@@ -483,7 +490,7 @@ export default function App() {
     (id: string, label: string) => {
       setFavoriteIds((prev) => {
         const exists = prev.includes(id);
-        showToast(exists ? `Removed ${label} from My List` : `Added ${label} to My List`);
+        showToast(exists ? `Removed ${label} from Favorites` : `Added ${label} to Favorites`);
         return exists ? prev.filter((item) => item !== id) : [id, ...prev];
       });
     },
@@ -567,21 +574,130 @@ export default function App() {
     [showToast]
   );
 
+  const loadSingleServerOnly = useCallback(
+    async (
+      sourceId: string,
+      cfg: SourceRegistryConfig,
+      options: { bypassCache?: boolean; silent?: boolean } = {}
+    ) => {
+      const serverName =
+        DEFAULT_SOURCES_REGISTRY.find((s) => s.id === sourceId)?.name ??
+        cfg.customSources.find((s) => s.id === sourceId)?.name ??
+        'Server';
+
+      const { entries: freshEntries, status } = await syncSingleSourceOnDemand(sourceId, cfg, {
+        bypassCache: options.bypassCache,
+        onSourceStatus: (st) => {
+          setSourceStatuses((prev) => ({ ...prev, [st.sourceId]: st }));
+        },
+      });
+
+      if (status.state === 'error') {
+        if (!options.silent) {
+          showToast(`${serverName}: ${status.error ?? 'Unable to load server'}`);
+        }
+        return;
+      }
+
+      const merged = [
+        ...parsedEntriesRef.current.filter((e) => e.sourceId !== sourceId),
+        ...freshEntries,
+      ];
+      parsedEntriesRef.current = merged;
+      startTransition(() => {
+        setParsedEntries(merged);
+      });
+      void saveCachedPlaylistEntries(merged);
+
+      if (!options.silent) {
+        showToast(`Loaded ${serverName} (${freshEntries.length} streams)`);
+      }
+
+      // Hydrate EPG lazily for newly added server channels in the background
+      if (freshEntries.length > 0 && cfg.enabledEpgFeedIds.length > 0) {
+        const { channels: newCh } = mergeChannelsWithEpg(freshEntries, {}, cfg);
+        if (newCh.length > 0) {
+          try {
+            const { map } = await syncXmltvEpgForChannels(newCh, cfg.enabledEpgFeedIds);
+            if (Object.keys(map).length > 0) {
+              startTransition(() => {
+                setEpgMap((prev) => ({ ...prev, ...map }));
+              });
+            }
+          } catch {
+            // Keep existing EPG map if optional server EPG fails
+          }
+        }
+      }
+    },
+    [showToast]
+  );
+
+  const removeServerEntriesInstantly = useCallback((sourceIdsToRemove: string[]) => {
+    const removeSet = new Set(sourceIdsToRemove);
+    const remaining = parsedEntriesRef.current.filter((e) => !removeSet.has(e.sourceId));
+    parsedEntriesRef.current = remaining;
+    startTransition(() => {
+      setParsedEntries(remaining);
+    });
+    void saveCachedPlaylistEntries(remaining);
+  }, []);
+
+  const handleLoadServerOnDemand = useCallback(
+    async (sourceId: string, options: { bypassCache?: boolean } = {}) => {
+      const prev = sourceConfigRef.current;
+      const isDefault = DEFAULT_SOURCES_REGISTRY.some((s) => s.id === sourceId);
+      const isCustom = prev.customSources.some((s) => s.id === sourceId);
+
+      let nextConfig = prev;
+      if (isDefault && !prev.enabledDefaultSourceIds.includes(sourceId)) {
+        nextConfig = {
+          ...prev,
+          enabledDefaultSourceIds: [...prev.enabledDefaultSourceIds, sourceId],
+        };
+        sourceConfigRef.current = nextConfig;
+        setSourceConfig(nextConfig);
+      } else if (isCustom) {
+        const target = prev.customSources.find((s) => s.id === sourceId);
+        if (target && !target.enabled) {
+          nextConfig = {
+            ...prev,
+            customSources: prev.customSources.map((s) =>
+              s.id === sourceId ? { ...s, enabled: true } : s
+            ),
+          };
+          sourceConfigRef.current = nextConfig;
+          setSourceConfig(nextConfig);
+        }
+      }
+
+      await loadSingleServerOnly(sourceId, nextConfig, { bypassCache: options.bypassCache });
+    },
+    [loadSingleServerOnly]
+  );
+
   const handleToggleDefaultSource = useCallback(
     (sourceId: string) => {
-      setSourceConfig((prev) => {
-        const enabled = prev.enabledDefaultSourceIds.includes(sourceId);
-        const next: SourceRegistryConfig = {
-          ...prev,
-          enabledDefaultSourceIds: enabled
-            ? prev.enabledDefaultSourceIds.filter((id) => id !== sourceId)
-            : [...prev.enabledDefaultSourceIds, sourceId],
-        };
-        void runSourcesAndEpgSync(next, { bypassCache: false });
-        return next;
-      });
+      const prev = sourceConfigRef.current;
+      const enabled = prev.enabledDefaultSourceIds.includes(sourceId);
+      const next: SourceRegistryConfig = {
+        ...prev,
+        enabledDefaultSourceIds: enabled
+          ? prev.enabledDefaultSourceIds.filter((id) => id !== sourceId)
+          : [...prev.enabledDefaultSourceIds, sourceId],
+      };
+      sourceConfigRef.current = next;
+      setSourceConfig(next);
+
+      if (enabled) {
+        // Instant local removal — zero network requests
+        removeServerEntriesInstantly([sourceId]);
+      } else {
+        // Load ONLY this single server on demand
+        void loadSingleServerOnly(sourceId, next, { bypassCache: false });
+      }
     },
-    [runSourcesAndEpgSync]
+    [loadSingleServerOnly, removeServerEntriesInstantly]
   );
 
   const handleToggleEpgFeed = useCallback(
@@ -596,74 +712,85 @@ export default function App() {
         };
         void runSourcesAndEpgSync(next, {
           bypassCache: false,
-          skipPlaylists: parsedEntries.length > 0,
-          existingEntries: parsedEntries,
+          skipPlaylists: parsedEntriesRef.current.length > 0,
+          existingEntries: parsedEntriesRef.current,
         });
-        return next;
-      });
-    },
-    [parsedEntries, runSourcesAndEpgSync]
-  );
-
-  const handleAddCustomSource = useCallback(
-    (source: CustomPlaylistSource) => {
-      setSourceConfig((prev) => {
-        const next: SourceRegistryConfig = {
-          ...prev,
-          customSources: [source, ...prev.customSources],
-        };
-        void runSourcesAndEpgSync(next, { bypassCache: true });
-        return next;
-      });
-      showToast(`Added ${source.name}`);
-    },
-    [runSourcesAndEpgSync, showToast]
-  );
-
-  const handleUpdateCustomSource = useCallback(
-    (updated: CustomPlaylistSource) => {
-      setSourceConfig((prev) => {
-        const next: SourceRegistryConfig = {
-          ...prev,
-          customSources: prev.customSources.map((s) => (s.id === updated.id ? updated : s)),
-        };
-        void runSourcesAndEpgSync(next, { bypassCache: true });
-        return next;
-      });
-      showToast(`Updated ${updated.name}`);
-    },
-    [runSourcesAndEpgSync, showToast]
-  );
-
-  const handleToggleCustomSource = useCallback(
-    (sourceId: string) => {
-      setSourceConfig((prev) => {
-        const next: SourceRegistryConfig = {
-          ...prev,
-          customSources: prev.customSources.map((s) =>
-            s.id === sourceId ? { ...s, enabled: !s.enabled } : s
-          ),
-        };
-        void runSourcesAndEpgSync(next, { bypassCache: false });
         return next;
       });
     },
     [runSourcesAndEpgSync]
   );
 
+  const handleAddCustomSource = useCallback(
+    (source: CustomPlaylistSource) => {
+      const prev = sourceConfigRef.current;
+      const next: SourceRegistryConfig = {
+        ...prev,
+        customSources: [source, ...prev.customSources],
+      };
+      sourceConfigRef.current = next;
+      setSourceConfig(next);
+      showToast(`Added ${source.name} — loading channels...`);
+      void loadSingleServerOnly(source.id, next, { bypassCache: true });
+    },
+    [loadSingleServerOnly, showToast]
+  );
+
+  const handleUpdateCustomSource = useCallback(
+    (updated: CustomPlaylistSource) => {
+      const prev = sourceConfigRef.current;
+      const next: SourceRegistryConfig = {
+        ...prev,
+        customSources: prev.customSources.map((s) => (s.id === updated.id ? updated : s)),
+      };
+      sourceConfigRef.current = next;
+      setSourceConfig(next);
+      showToast(`Updated ${updated.name}`);
+      if (updated.enabled) {
+        void loadSingleServerOnly(updated.id, next, { bypassCache: true });
+      } else {
+        removeServerEntriesInstantly([updated.id]);
+      }
+    },
+    [loadSingleServerOnly, removeServerEntriesInstantly, showToast]
+  );
+
+  const handleToggleCustomSource = useCallback(
+    (sourceId: string) => {
+      const prev = sourceConfigRef.current;
+      const target = prev.customSources.find((s) => s.id === sourceId);
+      const willEnable = target ? !target.enabled : true;
+      const next: SourceRegistryConfig = {
+        ...prev,
+        customSources: prev.customSources.map((s) =>
+          s.id === sourceId ? { ...s, enabled: willEnable } : s
+        ),
+      };
+      sourceConfigRef.current = next;
+      setSourceConfig(next);
+
+      if (willEnable) {
+        void loadSingleServerOnly(sourceId, next, { bypassCache: false });
+      } else {
+        removeServerEntriesInstantly([sourceId]);
+      }
+    },
+    [loadSingleServerOnly, removeServerEntriesInstantly]
+  );
+
   const handleRemoveCustomSource = useCallback(
     (sourceId: string) => {
-      setSourceConfig((prev) => {
-        const next: SourceRegistryConfig = {
-          ...prev,
-          customSources: prev.customSources.filter((s) => s.id !== sourceId),
-        };
-        void runSourcesAndEpgSync(next, { bypassCache: false });
-        return next;
-      });
+      const prev = sourceConfigRef.current;
+      const next: SourceRegistryConfig = {
+        ...prev,
+        customSources: prev.customSources.filter((s) => s.id !== sourceId),
+      };
+      sourceConfigRef.current = next;
+      setSourceConfig(next);
+      removeServerEntriesInstantly([sourceId]);
       showToast('Removed custom source');
     },
-    [runSourcesAndEpgSync, showToast]
+    [removeServerEntriesInstantly, showToast]
   );
 
   const handleDisableOfflineSources = useCallback(
@@ -1248,11 +1375,16 @@ export default function App() {
                 <LiveTvView
                   layout={layout}
                   channels={liveChannels}
+                  favoriteIds={favoriteIds}
+                  sourceConfig={sourceConfig}
+                  sourceStatuses={sourceStatuses}
                   initialChannelId={activeLiveChannelId}
                   isSyncingPlaylists={isSyncingPlaylists}
                   isSyncingEpg={isSyncingEpg}
                   epgMatchedCount={epgMatchedCount}
+                  onToggleFavorite={handleToggleFavorite}
                   onWatchLive={handleWatchLive}
+                  onLoadServerOnDemand={handleLoadServerOnDemand}
                   onOpenSourcesSettings={handleOpenSourcesSettings}
                   onRefreshSources={handleRefreshAllSources}
                 />
@@ -1275,7 +1407,9 @@ export default function App() {
                 <SeriesView
                   layout={layout}
                   liveChannels={liveChannels}
+                  favoriteIds={favoriteIds}
                   isSyncingPlaylists={isSyncingPlaylists}
+                  onToggleFavorite={handleToggleFavorite}
                   onOpenDetail={handleOpenDetail}
                   onWatchLive={handleWatchLive}
                   onOpenSourcesSettings={handleOpenSourcesSettings}
@@ -1298,9 +1432,11 @@ export default function App() {
                 <SearchView
                   layout={layout}
                   liveChannels={liveChannels}
+                  favoriteIds={favoriteIds}
                   query={searchQuery}
                   voiceSearchNonce={voiceSearchNonce}
                   lastVoiceSource={lastVoiceSource}
+                  onToggleFavorite={handleToggleFavorite}
                   onQueryChange={handleManualSearchQueryChange}
                   onActivateVoiceSearch={handleActivateVoiceSearch}
                   onOpenDetail={handleOpenDetail}
@@ -1433,6 +1569,11 @@ export default function App() {
             session={playerSession}
             settings={settings}
             liveChannels={liveChannels}
+            favoriteIds={favoriteIds}
+            sourceConfig={sourceConfig}
+            sourceStatuses={sourceStatuses}
+            onToggleFavorite={handleToggleFavorite}
+            onLoadServerOnDemand={handleLoadServerOnDemand}
             onSelectChannel={handleWatchLive}
             onSaveProgress={handleSaveProgress}
             onStreamDead={handleStreamDead}

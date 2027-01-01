@@ -444,6 +444,135 @@ async function fetchPlaylistText(
   return direct.text();
 }
 
+async function fetchStalkerM3uText(portalUrl: string, mac: string): Promise<string> {
+  if (!hasNativeProxyBridge()) {
+    const res = await fetch('/api/sources/stalker-m3u', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ portalUrl, mac }),
+    });
+    const ct = res.headers.get('content-type') ?? '';
+    if (res.ok && ct.includes('application/json')) {
+      const data = (await res.json()) as { content?: string; error?: string };
+      if (data.content) return data.content;
+    }
+    const errJson = (await res.json().catch(() => ({}))) as { error?: string };
+    throw new Error(errJson.error || `Stalker portal returned HTTP ${res.status}.`);
+  }
+
+  // Native Firestick APK bridge fallback via /__native_proxy
+  const base = portalUrl.replace(/\/+$/, '');
+  const endpoint = base.endsWith('.php') ? base : `${base}/portal.php`;
+  const hsRes = await fetch(
+    buildNativeProxyRawUrl(
+      `${endpoint}?type=stb&action=handshake&token=&JsHttpRequest=1-xml`
+    )
+  );
+  if (!hsRes.ok) throw new Error(`Stalker handshake returned HTTP ${hsRes.status}.`);
+  const hs = (await hsRes.json()) as { js?: { token?: string } };
+  if (!hs?.js?.token) throw new Error('Stalker portal rejected handshake.');
+
+  const chRes = await fetch(
+    buildNativeProxyRawUrl(
+      `${endpoint}?type=itv&action=get_all_channels&JsHttpRequest=1-xml&token=${encodeURIComponent(hs.js.token)}`
+    )
+  );
+  if (!chRes.ok) throw new Error(`Stalker channels returned HTTP ${chRes.status}.`);
+  const chJson = (await chRes.json()) as {
+    js?: { data?: Array<{ name?: string; number?: string | number; cmd?: string; logo?: string }> };
+  };
+  const lines = ['#EXTM3U'];
+  for (const ch of (chJson.js?.data ?? []).slice(0, 1500)) {
+    const url = (ch.cmd ?? '').replace(/^(ffmpeg|ffrt\d*|auto)\s+/i, '').trim();
+    if (!isSafeHttpUrl(url)) continue;
+    lines.push(
+      `#EXTINF:-1 tvg-chno="${ch.number ?? ''}" tvg-logo="${ch.logo ?? ''}" group-title="Stalker Live",${ch.name ?? 'Live Channel'}`
+    );
+    lines.push(url);
+  }
+  return lines.join('\n');
+}
+
+/**
+ * Fetches and parses a single built-in or custom server strictly on demand,
+ * avoiding redundant downloads of already-loaded playlists.
+ */
+export async function syncSingleSourceOnDemand(
+  sourceId: string,
+  config: SourceRegistryConfig,
+  options: {
+    bypassCache?: boolean;
+    onSourceStatus?: (status: SourceLoadStatus) => void;
+  } = {}
+): Promise<{ entries: ParsedM3uEntry[]; status: SourceLoadStatus }> {
+  const defaultSrc = DEFAULT_SOURCES_REGISTRY.find((s) => s.id === sourceId);
+  const customSrc = config.customSources.find((s) => s.id === sourceId);
+
+  if (!defaultSrc && !customSrc) {
+    const missing: SourceLoadStatus = {
+      sourceId,
+      state: 'error',
+      channelCount: 0,
+      error: 'Server not found in registry',
+      updatedAt: Date.now(),
+    };
+    options.onSourceStatus?.(missing);
+    return { entries: [], status: missing };
+  }
+
+  const loading: SourceLoadStatus = { sourceId, state: 'loading', channelCount: 0 };
+  options.onSourceStatus?.(loading);
+
+  try {
+    let parsed: ParsedM3uEntry[];
+    if (defaultSrc) {
+      const text = await fetchPlaylistText({
+        sourceId: defaultSrc.id,
+        bypassCache: options.bypassCache,
+      });
+      parsed = await parseM3uAsync(text, {
+        sourceId: defaultSrc.id,
+        sourceName: defaultSrc.name,
+        defaultCategory: defaultSrc.defaultCategory,
+        maxEntries: defaultSrc.providerGroup === 'FAST Channels' ? 1200 : 800,
+      });
+    } else {
+      const src = customSrc!;
+      const text =
+        src.kind === 'stalker' && src.stalkerPortalUrl && src.stalkerMac
+          ? await fetchStalkerM3uText(src.stalkerPortalUrl, src.stalkerMac)
+          : await fetchPlaylistText({
+              url: src.url,
+              bypassCache: options.bypassCache,
+            });
+      parsed = await parseM3uAsync(text, {
+        sourceId: src.id,
+        sourceName: src.name,
+        maxEntries: 1500,
+      });
+    }
+
+    const ready: SourceLoadStatus = {
+      sourceId,
+      state: 'ready',
+      channelCount: parsed.length,
+      updatedAt: Date.now(),
+    };
+    options.onSourceStatus?.(ready);
+    return { entries: parsed, status: ready };
+  } catch (err) {
+    const failed: SourceLoadStatus = {
+      sourceId,
+      state: 'error',
+      channelCount: 0,
+      error: err instanceof Error ? err.message : 'Unable to reach server',
+      updatedAt: Date.now(),
+    };
+    options.onSourceStatus?.(failed);
+    return { entries: [], status: failed };
+  }
+}
+
 /**
  * Fetches and parses all active default + custom playlists asynchronously in parallel.
  * Emits progressive batches via onEntriesUpdate so the UI renders real channels in <250ms.
@@ -484,55 +613,6 @@ export async function syncAllActivePlaylists(
     'roku-all',
   ]);
 
-  const fetchStalkerM3uText = async (portalUrl: string, mac: string): Promise<string> => {
-    if (!hasNativeProxyBridge()) {
-      const res = await fetch('/api/sources/stalker-m3u', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ portalUrl, mac }),
-      });
-      const ct = res.headers.get('content-type') ?? '';
-      if (res.ok && ct.includes('application/json')) {
-        const data = (await res.json()) as { content?: string; error?: string };
-        if (data.content) return data.content;
-      }
-      const errJson = (await res.json().catch(() => ({}))) as { error?: string };
-      throw new Error(errJson.error || `Stalker portal returned HTTP ${res.status}.`);
-    }
-
-    // Native Firestick APK bridge fallback via /__native_proxy
-    const base = portalUrl.replace(/\/+$/, '');
-    const endpoint = base.endsWith('.php') ? base : `${base}/portal.php`;
-    const hsRes = await fetch(
-      buildNativeProxyRawUrl(
-        `${endpoint}?type=stb&action=handshake&token=&JsHttpRequest=1-xml`
-      )
-    );
-    if (!hsRes.ok) throw new Error(`Stalker handshake returned HTTP ${hsRes.status}.`);
-    const hs = (await hsRes.json()) as { js?: { token?: string } };
-    if (!hs?.js?.token) throw new Error('Stalker portal rejected handshake.');
-
-    const chRes = await fetch(
-      buildNativeProxyRawUrl(
-        `${endpoint}?type=itv&action=get_all_channels&JsHttpRequest=1-xml&token=${encodeURIComponent(hs.js.token)}`
-      )
-    );
-    if (!chRes.ok) throw new Error(`Stalker channels returned HTTP ${chRes.status}.`);
-    const chJson = (await chRes.json()) as {
-      js?: { data?: Array<{ name?: string; number?: string | number; cmd?: string; logo?: string }> };
-    };
-    const lines = ['#EXTM3U'];
-    for (const ch of (chJson.js?.data ?? []).slice(0, 1200)) {
-      const url = (ch.cmd ?? '').replace(/^(ffmpeg|ffrt\d*|auto)\s+/i, '').trim();
-      if (!isSafeHttpUrl(url)) continue;
-      lines.push(
-        `#EXTINF:-1 tvg-chno="${ch.number ?? ''}" tvg-logo="${ch.logo ?? ''}" group-title="Stalker Live",${ch.name ?? 'Live Channel'}`
-      );
-      lines.push(url);
-    }
-    return lines.join('\n');
-  };
-
   const loadDefaultSource = async (src: (typeof activeDefaults)[number], emitImmediately: boolean) => {
     const loading: SourceLoadStatus = { sourceId: src.id, state: 'loading', channelCount: 0 };
     statuses[src.id] = loading;
@@ -547,7 +627,7 @@ export async function syncAllActivePlaylists(
         sourceId: src.id,
         sourceName: src.name,
         defaultCategory: src.defaultCategory,
-        maxEntries: src.providerGroup === 'FAST Channels' ? 450 : 320,
+        maxEntries: src.providerGroup === 'FAST Channels' ? 1200 : 800,
       });
       entriesBySource.set(src.id, parsed);
       if (emitImmediately) emitProgress();
@@ -589,7 +669,7 @@ export async function syncAllActivePlaylists(
       const parsed = await parseM3uAsync(text, {
         sourceId: src.id,
         sourceName: src.name,
-        maxEntries: 600,
+        maxEntries: 1500,
       });
       entriesBySource.set(src.id, parsed);
       emitProgress();

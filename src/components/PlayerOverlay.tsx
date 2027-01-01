@@ -59,6 +59,7 @@ import {
   mapKeyboardEventToFireAction,
   type FireRemoteAction,
 } from '../services/fireTvRemote';
+import type { SourceLoadStatus, SourceRegistryConfig } from '../services/sourceRegistry';
 import type { AdaptiveLayoutState } from '../services/windowClassEngine';
 import { BreezyBrandMark } from './BreezyBrandLogo';
 import { InPlayerTvGuide } from './InPlayerTvGuide';
@@ -93,6 +94,11 @@ interface PlayerOverlayProps {
   session: PlayerSession;
   settings: SettingsState;
   liveChannels?: LiveChannel[];
+  favoriteIds?: string[];
+  sourceConfig?: SourceRegistryConfig;
+  sourceStatuses?: Record<string, SourceLoadStatus>;
+  onToggleFavorite?: (id: string, label: string) => void;
+  onLoadServerOnDemand?: (sourceId: string, options?: { bypassCache?: boolean }) => Promise<void>;
   onSelectChannel?: (channel: LiveChannel) => void;
   onSaveProgress: (
     mediaId: string,
@@ -195,6 +201,11 @@ export function PlayerOverlay({
   session,
   settings,
   liveChannels = [],
+  favoriteIds = [],
+  sourceConfig,
+  sourceStatuses,
+  onToggleFavorite,
+  onLoadServerOnDemand,
   onSelectChannel,
   onSaveProgress,
   onPlayNextEpisode,
@@ -2733,8 +2744,13 @@ export function PlayerOverlay({
         {guideOpen && liveChannels.length > 0 && onSelectChannel && (
           <InPlayerTvGuide
             channels={liveChannels}
+            favoriteIds={favoriteIds}
+            sourceConfig={sourceConfig}
+            sourceStatuses={sourceStatuses}
             currentMediaId={session.mediaId}
             isTvMode={layout.isTvMode}
+            onToggleFavorite={onToggleFavorite}
+            onLoadServerOnDemand={onLoadServerOnDemand}
             onSelectChannel={onSelectChannel}
             onClose={() => {
               setGuideOpen(false);
@@ -3116,8 +3132,13 @@ export function PlayerOverlay({
       {guideOpen && liveChannels.length > 0 && onSelectChannel && (
         <InPlayerTvGuide
           channels={liveChannels}
+          favoriteIds={favoriteIds}
+          sourceConfig={sourceConfig}
+          sourceStatuses={sourceStatuses}
           currentMediaId={session.mediaId}
           isTvMode={layout.isTvMode}
+          onToggleFavorite={onToggleFavorite}
+          onLoadServerOnDemand={onLoadServerOnDemand}
           onSelectChannel={onSelectChannel}
           onClose={() => {
             setGuideOpen(false);

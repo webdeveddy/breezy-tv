@@ -5,7 +5,12 @@ import { useAutoLoadMore } from '../hooks/useAutoLoadMore';
 import { useBrowseViewMode } from '../hooks/useBrowseViewMode';
 import type { AdaptiveLayoutState } from '../services/windowClassEngine';
 import { ChannelArtwork } from './ChannelArtwork';
-import { AutoLoadSentinel, ChannelListRow, ViewModeToggle } from './ChannelListRow';
+import {
+  AutoLoadSentinel,
+  ChannelListRow,
+  FavoriteHeartButton,
+  ViewModeToggle,
+} from './ChannelListRow';
 
 interface MoviesViewProps {
   layout: AdaptiveLayoutState;
@@ -61,35 +66,49 @@ const MOVIE_GENRE_PATTERNS: readonly [Exclude<MovieGenre, 'All Movies'>, RegExp]
 
 const MovieGridCard = memo(function MovieGridCard({
   channel,
+  isFavorite,
+  onToggleFavorite,
   onOpenDetail,
   onFocusItem,
 }: {
   channel: LiveChannel;
+  isFavorite: boolean;
+  onToggleFavorite: (id: string, label: string) => void;
   onOpenDetail: (id: string) => void;
   onFocusItem: () => void;
 }) {
   return (
-    <button
-      type="button"
-      onClick={() => onOpenDetail(channel.id)}
-      onFocus={onFocusItem}
-      className="cv-auto-card tv-card group flex h-full cursor-pointer flex-col overflow-hidden rounded-2xl border border-outline bg-surface-container text-left transition-transform duration-150 hover:scale-[1.03] hover:border-primary focus:scale-[1.03] focus:outline-none focus-visible:ring-[3px] focus-visible:ring-primary"
-    >
-      <div className="aspect-video w-full">
-        <ChannelArtwork channel={channel} showLiveBadge showSourceBadge />
-      </div>
-      <div className="flex flex-col gap-1 p-4">
-        <span className="font-label text-xs font-semibold text-primary tabular-nums">
-          CH {channel.number} · {channel.timeLeft}
-        </span>
-        <span className="truncate font-headline text-lg font-semibold text-on-surface">
-          {channel.name}
-        </span>
-        <span className="truncate font-body text-sm text-on-surface-variant">
-          {channel.currentShow}
-        </span>
-      </div>
-    </button>
+    <div className="cv-auto-card tv-card group relative flex h-full flex-col overflow-hidden rounded-2xl border border-outline bg-surface-container transition-transform duration-150 hover:scale-[1.03] hover:border-primary focus-within:border-primary">
+      <button
+        type="button"
+        onClick={() => onOpenDetail(channel.id)}
+        onFocus={onFocusItem}
+        className="flex h-full w-full cursor-pointer flex-col text-left focus:outline-none focus-visible:ring-[3px] focus-visible:ring-primary"
+      >
+        <div className="aspect-video w-full">
+          <ChannelArtwork channel={channel} showLiveBadge showSourceBadge />
+        </div>
+        <div className="flex flex-col gap-1 p-4">
+          <span className="font-label text-xs font-semibold text-primary tabular-nums">
+            CH {channel.number} · {channel.timeLeft}
+          </span>
+          <span className="truncate font-headline text-lg font-semibold text-on-surface">
+            {channel.name}
+          </span>
+          <span className="truncate font-body text-sm text-on-surface-variant">
+            {channel.currentShow}
+          </span>
+        </div>
+      </button>
+      <FavoriteHeartButton
+        overlay
+        isFavorite={isFavorite}
+        channelName={channel.name}
+        onFocus={onFocusItem}
+        onToggle={() => onToggleFavorite(channel.id, channel.name)}
+        className="absolute top-2.5 right-2.5 z-30"
+      />
+    </div>
   );
 });
 
@@ -150,8 +169,9 @@ export function MoviesView({
     [filteredMovies, visibleLimit]
   );
 
+  const favoriteSet = useMemo(() => new Set(favoriteIds), [favoriteIds]);
   const featured = filteredMovies[0] ?? allMovieChannels[0] ?? null;
-  const isSaved = featured ? favoriteIds.includes(featured.id) : false;
+  const isSaved = featured ? favoriteSet.has(featured.id) : false;
 
   if (!featured) {
     return (
@@ -311,8 +331,10 @@ export function MoviesView({
             <ChannelListRow
               key={ch.id}
               channel={ch}
+              isFavorite={favoriteSet.has(ch.id)}
               onPrimaryClick={() => onWatchLive(ch)}
               onFocusItem={() => handleItemFocusNearEnd(idx)}
+              onToggleFavorite={() => onToggleFavorite(ch.id, ch.name)}
               onOpenDetail={() => onOpenDetail(ch.id)}
             />
           ))}
@@ -337,6 +359,8 @@ export function MoviesView({
               <MovieGridCard
                 key={ch.id}
                 channel={ch}
+                isFavorite={favoriteSet.has(ch.id)}
+                onToggleFavorite={onToggleFavorite}
                 onOpenDetail={onOpenDetail}
                 onFocusItem={() => handleItemFocusNearEnd(idx)}
               />

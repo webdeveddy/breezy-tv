@@ -40,13 +40,18 @@ export function useAutoLoadMore({
 
   const hasMore = visibleLimit < totalCount;
 
-  const loadMore = useCallback(() => {
-    startTransition(() => {
+  const loadMore = useCallback((immediate = false) => {
+    const update = () => {
       setVisibleLimit((prev) => {
         if (prev >= totalCount) return prev;
         return Math.min(totalCount, prev + pageSize);
       });
-    });
+    };
+    if (immediate) {
+      update();
+    } else {
+      startTransition(update);
+    }
   }, [pageSize, totalCount]);
 
   // Viewport or scroll-container IntersectionObserver with generous prefetch margin
@@ -55,39 +60,50 @@ export function useAutoLoadMore({
     const sentinel = sentinelRef.current;
     if (!sentinel) return;
 
+    const rootEl = scrollRootRef?.current ?? null;
+    const checkNearBottom = () => {
+      const rect = sentinel.getBoundingClientRect();
+      const limitY = rootEl
+        ? rootEl.getBoundingClientRect().bottom + 520
+        : window.innerHeight + 520;
+      if (rect.top <= limitY) {
+        loadMore(false);
+      }
+    };
+
+    // Immediately verify after a batch renders in case sentinel is still inside the prefetch band
+    const raf = requestAnimationFrame(checkNearBottom);
+
     if (typeof IntersectionObserver === 'undefined') {
-      // Fallback for legacy WebViews: load next chunk immediately on scroll
-      const rootEl = scrollRootRef?.current;
-      const onScroll = () => {
-        const rect = sentinel.getBoundingClientRect();
-        const limitY = rootEl ? rootEl.getBoundingClientRect().bottom + 420 : window.innerHeight + 420;
-        if (rect.top <= limitY) {
-          loadMore();
-        }
-      };
       const target: EventTarget = rootEl ?? window;
-      target.addEventListener('scroll', onScroll, { passive: true });
-      return () => target.removeEventListener('scroll', onScroll);
+      target.addEventListener('scroll', checkNearBottom, { passive: true });
+      return () => {
+        cancelAnimationFrame(raf);
+        target.removeEventListener('scroll', checkNearBottom);
+      };
     }
 
     const observer = new IntersectionObserver(
       (entries) => {
         for (const entry of entries) {
           if (entry.isIntersecting) {
-            loadMore();
+            loadMore(false);
             break;
           }
         }
       },
       {
-        root: scrollRootRef?.current ?? null,
-        rootMargin: '480px 0px',
+        root: rootEl,
+        rootMargin: '520px 0px',
         threshold: 0,
       }
     );
 
     observer.observe(sentinel);
-    return () => observer.disconnect();
+    return () => {
+      cancelAnimationFrame(raf);
+      observer.disconnect();
+    };
   }, [hasMore, loadMore, scrollRootRef, visibleLimit]);
 
   // Triggered when a Fire TV D-Pad / keyboard user focuses an item near the end of rendered rows
@@ -95,7 +111,7 @@ export function useAutoLoadMore({
     (itemIndex: number) => {
       if (!hasMore) return;
       if (itemIndex >= visibleLimit - focusLeadItems) {
-        loadMore();
+        loadMore(true);
       }
     },
     [focusLeadItems, hasMore, loadMore, visibleLimit]

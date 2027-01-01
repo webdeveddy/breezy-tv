@@ -144,11 +144,21 @@ function getTopmostDialogScope(): HTMLElement | null {
 function collectCandidates(scope: ParentNode): CandidateItem[] {
   const nodes = scope.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR);
   const items: CandidateItem[] = [];
+  const vh = window.innerHeight || 720;
+  const active = document.activeElement;
+  const minY = -420;
+  const maxY = vh + 420;
 
   for (let i = 0; i < nodes.length; i++) {
     const el = nodes[i];
     if (el.getAttribute('aria-hidden') === 'true') continue;
     const rect = el.getBoundingClientRect();
+    if (rect.width <= 1 || rect.height <= 1) continue;
+    // Skip elements far outside the active viewport band (always keep activeElement & rail)
+    const inRail = Boolean(el.closest('[data-tv-zone="rail"]'));
+    if (el !== active && !inRail && (rect.bottom < minY || rect.top > maxY)) {
+      continue;
+    }
     if (!isElementVisible(el, rect)) continue;
 
     items.push({
@@ -156,7 +166,7 @@ function collectCandidates(scope: ParentNode): CandidateItem[] {
       rect,
       cx: rect.left + rect.width / 2,
       cy: rect.top + rect.height / 2,
-      inRail: Boolean(el.closest('[data-tv-zone="rail"]')),
+      inRail,
     });
   }
 

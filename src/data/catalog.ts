@@ -45,6 +45,10 @@ export interface LiveChannel {
   logo?: string;
   sourceId?: string;
   sourceName?: string;
+  /** All server IDs that provide a stream mirror for this channel */
+  sourceIds?: string[];
+  /** All server display names that provide a stream mirror for this channel */
+  sourceNames?: string[];
   flaggedDead?: boolean;
   hasEpg?: boolean;
   currentShow: string;

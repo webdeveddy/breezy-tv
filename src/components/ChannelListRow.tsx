@@ -1,8 +1,67 @@
 import { memo, useState, type RefObject } from 'react';
-import { Info, LayoutGrid, List, Play, Trash2 } from 'lucide-react';
+import { Heart, Info, LayoutGrid, List, Play, Trash2 } from 'lucide-react';
 import type { LiveChannel } from '../data/catalog';
 import type { BrowseViewMode } from '../hooks/useBrowseViewMode';
 import { isLogoFailed, markLogoFailed } from '../services/m3uParser';
+
+interface FavoriteHeartButtonProps {
+  isFavorite: boolean;
+  channelName: string;
+  onToggle: () => void;
+  onFocus?: () => void;
+  overlay?: boolean;
+  size?: 'sm' | 'md';
+  className?: string;
+}
+
+/**
+ * Accessible one-tap / Fire TV D-Pad Heart button to immediately add or remove
+ * a channel from Favorites without opening its detail page or starting playback.
+ */
+export const FavoriteHeartButton = memo(function FavoriteHeartButton({
+  isFavorite,
+  channelName,
+  onToggle,
+  onFocus,
+  overlay = false,
+  size = 'sm',
+  className = '',
+}: FavoriteHeartButtonProps) {
+  const sizeClass = size === 'md' ? 'h-11 w-11' : 'h-10 w-10';
+  const iconClass = size === 'md' ? 'h-5 w-5' : 'h-4 w-4';
+  const stateClass = overlay
+    ? isFavorite
+      ? 'border-[#FF4D6D]/85 bg-[#0B0D12]/88 text-[#FF4D6D] shadow-lg backdrop-blur-md hover:bg-[#1E1019]'
+      : 'border-white/25 bg-[#0B0D12]/78 text-white/90 shadow-md backdrop-blur-md hover:border-[#FF4D6D]/80 hover:text-[#FF4D6D]'
+    : isFavorite
+      ? 'border-[#FF4D6D]/70 bg-[#FF4D6D]/15 text-[#FF4D6D] hover:bg-[#FF4D6D]/25'
+      : 'border-outline bg-surface-container text-on-surface-variant hover:border-[#FF4D6D]/70 hover:text-[#FF4D6D]';
+
+  const label = isFavorite
+    ? `Remove ${channelName} from Favorites`
+    : `Add ${channelName} to Favorites`;
+
+  return (
+    <button
+      type="button"
+      data-fav-toggle="true"
+      aria-pressed={isFavorite}
+      aria-label={label}
+      title={label}
+      onFocus={onFocus}
+      onClick={(e) => {
+        e.stopPropagation();
+        onToggle();
+      }}
+      className={`inline-flex shrink-0 cursor-pointer items-center justify-center rounded-full border transition-all duration-150 active:scale-90 focus:outline-none focus-visible:ring-2 focus-visible:ring-[#FF4D6D] ${sizeClass} ${stateClass} ${className}`}
+    >
+      <Heart
+        className={`${iconClass} transition-transform duration-150 ${isFavorite ? 'scale-105 fill-current' : ''}`}
+        aria-hidden="true"
+      />
+    </button>
+  );
+});
 
 interface ViewModeToggleProps {
   mode: BrowseViewMode;
@@ -94,14 +153,17 @@ const CompactChannelLogo = memo(function CompactChannelLogo({ channel }: { chann
 
 interface ChannelListRowProps {
   channel: LiveChannel;
+  rowIndex?: number;
   defaultFocus?: boolean;
   isSelected?: boolean;
+  isFavorite?: boolean;
   badgeText?: string;
   badgeStrong?: boolean;
   subtitleOverride?: string;
   onPrimaryClick: () => void;
   onFocusItem?: () => void;
   onMouseEnterItem?: () => void;
+  onToggleFavorite?: () => void;
   onOpenDetail?: () => void;
   onRemove?: () => void;
   removeLabel?: string;
@@ -113,20 +175,24 @@ interface ChannelListRowProps {
  */
 export const ChannelListRow = memo(function ChannelListRow({
   channel,
+  rowIndex,
   defaultFocus = false,
   isSelected = false,
+  isFavorite = false,
   badgeText,
   badgeStrong = false,
   subtitleOverride,
   onPrimaryClick,
   onFocusItem,
   onMouseEnterItem,
+  onToggleFavorite,
   onOpenDetail,
   onRemove,
   removeLabel,
 }: ChannelListRowProps) {
   return (
     <div
+      data-vrow-index={rowIndex}
       className={`cv-auto-row flex items-center gap-2 rounded-2xl border p-2.5 transition-colors sm:p-3 ${
         isSelected
           ? 'border-primary/80 bg-surface-container'
@@ -201,6 +267,15 @@ export const ChannelListRow = memo(function ChannelListRow({
           <Play className="h-4 w-4 fill-current" />
         </span>
       </button>
+
+      {onToggleFavorite && (
+        <FavoriteHeartButton
+          isFavorite={isFavorite}
+          channelName={channel.name}
+          onToggle={onToggleFavorite}
+          onFocus={onFocusItem}
+        />
+      )}
 
       {onOpenDetail && (
         <button

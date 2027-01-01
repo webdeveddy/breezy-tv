@@ -218,6 +218,8 @@ export function buildDeduplicatedChannels(
       entry: ParsedM3uEntry;
       sources: StreamSource[];
       seenUrls: Set<string>;
+      sourceIds: Set<string>;
+      sourceNames: Set<string>;
       category: ChannelCategory;
       mainCategory: MainCategory;
       subCategory: string;
@@ -237,6 +239,8 @@ export function buildDeduplicatedChannels(
 
     if (existing) {
       duplicateMergedCount += 1;
+      existing.sourceIds.add(entry.sourceId);
+      existing.sourceNames.add(entry.sourceName);
       if (!existing.seenUrls.has(entry.streamUrl)) {
         existing.seenUrls.add(entry.streamUrl);
         existing.sources.push(sourceItem);
@@ -262,6 +266,8 @@ export function buildDeduplicatedChannels(
         entry,
         sources: [sourceItem],
         seenUrls: new Set([entry.streamUrl]),
+        sourceIds: new Set([entry.sourceId]),
+        sourceNames: new Set([entry.sourceName]),
         category: normalized.legacyCategory,
         mainCategory: normalized.mainCategory,
         subCategory: normalized.subCategory,
@@ -306,6 +312,8 @@ export function buildDeduplicatedChannels(
       logo: validLogo,
       sourceId: item.entry.sourceId,
       sourceName: item.entry.sourceName,
+      sourceIds: Array.from(item.sourceIds),
+      sourceNames: Array.from(item.sourceNames),
       flaggedDead,
       hasEpg: false,
       currentShow: item.entry.groupTitle ? `${item.entry.name} · ${item.entry.groupTitle}` : item.entry.name,

@@ -11,15 +11,22 @@ import {
 } from '../services/smartSearchEngine';
 import type { AdaptiveLayoutState } from '../services/windowClassEngine';
 import { ChannelArtwork } from './ChannelArtwork';
-import { AutoLoadSentinel, ChannelListRow, ViewModeToggle } from './ChannelListRow';
+import {
+  AutoLoadSentinel,
+  ChannelListRow,
+  FavoriteHeartButton,
+  ViewModeToggle,
+} from './ChannelListRow';
 
 interface SearchViewProps {
   layout: AdaptiveLayoutState;
   liveChannels: LiveChannel[];
+  favoriteIds?: string[];
   query: string;
   /** Increments whenever an Alexa / Voice search triggers from any screen */
   voiceSearchNonce?: number;
   lastVoiceSource?: 'alexa' | 'voice' | 'manual';
+  onToggleFavorite?: (id: string, label: string) => void;
   onQueryChange: (next: string) => void;
   onActivateVoiceSearch: () => void;
   onOpenDetail: (id: string) => void;
@@ -70,6 +77,8 @@ const POPULAR_SEARCHES = [
 interface SearchResultCardProps {
   item: ScoredSearchChannel;
   defaultFocus?: boolean;
+  isFavorite?: boolean;
+  onToggleFavorite?: (id: string, label: string) => void;
   onWatchLive: (channel: LiveChannel) => void;
   onOpenDetail: (id: string) => void;
   onFocusItem?: () => void;
@@ -78,6 +87,8 @@ interface SearchResultCardProps {
 const SearchResultCard = memo(function SearchResultCard({
   item,
   defaultFocus = false,
+  isFavorite = false,
+  onToggleFavorite,
   onWatchLive,
   onOpenDetail,
   onFocusItem,
@@ -87,14 +98,26 @@ const SearchResultCard = memo(function SearchResultCard({
 
   return (
     <div className="cv-auto-card flex h-full flex-col overflow-hidden rounded-2xl border border-outline bg-surface-container transition-transform duration-150 hover:border-primary">
-      <button
-        type="button"
-        onClick={() => onWatchLive(ch)}
-        onFocus={onFocusItem}
-        className="aspect-video w-full cursor-pointer text-left focus:outline-none focus-visible:ring-2 focus-visible:ring-primary"
-      >
-        <ChannelArtwork channel={ch} showLiveBadge showSourceBadge />
-      </button>
+      <div className="relative aspect-video w-full">
+        <button
+          type="button"
+          onClick={() => onWatchLive(ch)}
+          onFocus={onFocusItem}
+          className="h-full w-full cursor-pointer text-left focus:outline-none focus-visible:ring-2 focus-visible:ring-primary"
+        >
+          <ChannelArtwork channel={ch} showLiveBadge showSourceBadge />
+        </button>
+        {onToggleFavorite && (
+          <FavoriteHeartButton
+            overlay
+            isFavorite={isFavorite}
+            channelName={ch.name}
+            onFocus={onFocusItem}
+            onToggle={() => onToggleFavorite(ch.id, ch.name)}
+            className="absolute top-2.5 right-2.5 z-30"
+          />
+        )}
+      </div>
       <div className="flex flex-1 flex-col justify-between gap-2.5 p-4">
         <div className="flex flex-col gap-0.5">
           <div className="flex items-center justify-between gap-2">
@@ -159,9 +182,11 @@ function SuggestionIcon({ type }: { type: AutocompleteSuggestion['type'] }) {
 export function SearchView({
   layout,
   liveChannels,
+  favoriteIds = [],
   query,
   voiceSearchNonce = 0,
   lastVoiceSource = 'manual',
+  onToggleFavorite,
   onQueryChange,
   onActivateVoiceSearch,
   onOpenDetail,
@@ -172,6 +197,7 @@ export function SearchView({
   const [suggestionsDismissed, setSuggestionsDismissed] = useState(false);
   const [highlightedIdx, setHighlightedIdx] = useState<number>(-1);
   const { viewMode, setViewMode } = useBrowseViewMode();
+  const favoriteSet = useMemo(() => new Set(favoriteIds), [favoriteIds]);
   const resultsSectionRef = useRef<HTMLElement | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
 
@@ -682,6 +708,7 @@ export function SearchView({
                       key={item.channel.id}
                       channel={item.channel}
                       defaultFocus={hasQuery && idx === 0}
+                      isFavorite={favoriteSet.has(item.channel.id)}
                       badgeText={item.badge}
                       badgeStrong={isStrongMatch}
                       subtitleOverride={
@@ -691,6 +718,11 @@ export function SearchView({
                       }
                       onPrimaryClick={() => onWatchLive(item.channel)}
                       onFocusItem={() => handleItemFocusNearEnd(idx)}
+                      onToggleFavorite={
+                        onToggleFavorite
+                          ? () => onToggleFavorite(item.channel.id, item.channel.name)
+                          : undefined
+                      }
                       onOpenDetail={() => onOpenDetail(item.channel.id)}
                     />
                   );
@@ -716,6 +748,8 @@ export function SearchView({
                       key={item.channel.id}
                       item={item}
                       defaultFocus={hasQuery && idx === 0}
+                      isFavorite={favoriteSet.has(item.channel.id)}
+                      onToggleFavorite={onToggleFavorite}
                       onWatchLive={onWatchLive}
                       onOpenDetail={onOpenDetail}
                       onFocusItem={() => handleItemFocusNearEnd(idx)}
@@ -761,8 +795,14 @@ export function SearchView({
                       key={item.channel.id}
                       channel={item.channel}
                       defaultFocus={primaryMatches.length === 0 && idx === 0}
+                      isFavorite={favoriteSet.has(item.channel.id)}
                       badgeText={item.badge}
                       onPrimaryClick={() => onWatchLive(item.channel)}
+                      onToggleFavorite={
+                        onToggleFavorite
+                          ? () => onToggleFavorite(item.channel.id, item.channel.name)
+                          : undefined
+                      }
                       onOpenDetail={() => onOpenDetail(item.channel.id)}
                     />
                   ))}
@@ -779,6 +819,8 @@ export function SearchView({
                       key={item.channel.id}
                       item={item}
                       defaultFocus={primaryMatches.length === 0 && idx === 0}
+                      isFavorite={favoriteSet.has(item.channel.id)}
+                      onToggleFavorite={onToggleFavorite}
                       onWatchLive={onWatchLive}
                       onOpenDetail={onOpenDetail}
                     />

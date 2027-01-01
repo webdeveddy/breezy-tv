@@ -48,14 +48,20 @@ jobs:
           npx cap init "Breezy TV" "tv.breezy.app" --web-dir=dist
           npx cap add android
           npx cap sync android
-          # Remove default Capacitor raster splash & foreground PNG bloat
+          # Completely remove default Capacitor icons, adaptive XMLs, and splash PNGs so zero stock icons survive
+          rm -rf android/app/src/main/res/mipmap-*
+          rm -rf android/app/src/main/res/drawable-v24
           rm -rf android/app/src/main/res/drawable-port-* android/app/src/main/res/drawable-land-*
           rm -f android/app/src/main/res/drawable/splash.png
-          rm -f android/app/src/main/res/drawable-v24/ic_launcher_foreground.xml
-          rm -f android/app/src/main/res/mipmap-*/ic_launcher_foreground.png
-          rm -f android/app/src/main/res/mipmap-*/ic_launcher.png android/app/src/main/res/mipmap-*/ic_launcher_round.png
-          # Copy optimized WebP Fire TV banner, pure Vector Drawables, Android 12+ splash & strings.xml
+          rm -f android/app/src/main/res/drawable/ic_launcher_background.xml
+          rm -f android/app/src/main/res/drawable/ic_launcher_foreground.xml
+          rm -f android/app/src/main/res/values/ic_launcher_background.xml
+          # Copy new Fire TV 16:9 banners, high-contrast PNG launcher icons, adaptive artwork, splash & strings.xml
           cp -rf android-assets/res/* android/app/src/main/res/
+          test -f android/app/src/main/res/drawable-xhdpi/tv_banner.png
+          test -f android/app/src/main/res/drawable-nodpi/tv_banner.png
+          test -f android/app/src/main/res/drawable-television-nodpi/ic_launcher_foreground_art.png
+          test -f android/app/src/main/res/mipmap-nodpi/ic_launcher.png
           cp -f android-assets/AndroidManifest.xml android/app/src/main/AndroidManifest.xml
           cp -f android-assets/proguard-rules.pro android/app/proguard-rules.pro
           cp -f android-assets/gradle/breezy-release-optimize.gradle android/app/breezy-release-optimize.gradle

@@ -1,16 +1,23 @@
 import { memo, useMemo, useState } from 'react';
-import { Clapperboard, Info, Play, SlidersHorizontal } from 'lucide-react';
+import { Clapperboard, Heart, Info, Play, SlidersHorizontal } from 'lucide-react';
 import type { LiveChannel } from '../data/catalog';
 import { useAutoLoadMore } from '../hooks/useAutoLoadMore';
 import { useBrowseViewMode } from '../hooks/useBrowseViewMode';
 import type { AdaptiveLayoutState } from '../services/windowClassEngine';
 import { ChannelArtwork } from './ChannelArtwork';
-import { AutoLoadSentinel, ChannelListRow, ViewModeToggle } from './ChannelListRow';
+import {
+  AutoLoadSentinel,
+  ChannelListRow,
+  FavoriteHeartButton,
+  ViewModeToggle,
+} from './ChannelListRow';
 
 interface SeriesViewProps {
   layout: AdaptiveLayoutState;
   liveChannels: LiveChannel[];
+  favoriteIds?: string[];
   isSyncingPlaylists: boolean;
+  onToggleFavorite?: (id: string, label: string) => void;
   onOpenDetail: (id: string) => void;
   onWatchLive: (channel: LiveChannel) => void;
   onOpenSourcesSettings: () => void;
@@ -70,42 +77,60 @@ const SERIES_GENRE_RULES: readonly SeriesRule[] = [
 
 const SeriesGridCard = memo(function SeriesGridCard({
   channel,
+  isFavorite,
+  onToggleFavorite,
   onOpenDetail,
   onFocusItem,
 }: {
   channel: LiveChannel;
+  isFavorite: boolean;
+  onToggleFavorite?: (id: string, label: string) => void;
   onOpenDetail: (id: string) => void;
   onFocusItem: () => void;
 }) {
   return (
-    <button
-      type="button"
-      onClick={() => onOpenDetail(channel.id)}
-      onFocus={onFocusItem}
-      className="cv-auto-card tv-card group flex h-full cursor-pointer flex-col overflow-hidden rounded-2xl border border-outline bg-surface-container text-left transition-transform duration-150 hover:scale-[1.03] hover:border-primary focus:scale-[1.03] focus:outline-none focus-visible:ring-[3px] focus-visible:ring-primary"
-    >
-      <div className="aspect-video w-full">
-        <ChannelArtwork channel={channel} showLiveBadge showSourceBadge />
-      </div>
-      <div className="flex flex-col gap-1 p-4">
-        <span className="font-label text-xs font-semibold text-primary tabular-nums">
-          {channel.mainCategory} · CH {channel.number}
-        </span>
-        <span className="truncate font-headline text-lg font-semibold text-on-surface">
-          {channel.name}
-        </span>
-        <span className="truncate font-body text-sm text-on-surface-variant">
-          {channel.currentShow}
-        </span>
-      </div>
-    </button>
+    <div className="cv-auto-card tv-card group relative flex h-full flex-col overflow-hidden rounded-2xl border border-outline bg-surface-container transition-transform duration-150 hover:scale-[1.03] hover:border-primary focus-within:border-primary">
+      <button
+        type="button"
+        onClick={() => onOpenDetail(channel.id)}
+        onFocus={onFocusItem}
+        className="flex h-full w-full cursor-pointer flex-col text-left focus:outline-none focus-visible:ring-[3px] focus-visible:ring-primary"
+      >
+        <div className="aspect-video w-full">
+          <ChannelArtwork channel={channel} showLiveBadge showSourceBadge />
+        </div>
+        <div className="flex flex-col gap-1 p-4">
+          <span className="font-label text-xs font-semibold text-primary tabular-nums">
+            {channel.mainCategory} · CH {channel.number}
+          </span>
+          <span className="truncate font-headline text-lg font-semibold text-on-surface">
+            {channel.name}
+          </span>
+          <span className="truncate font-body text-sm text-on-surface-variant">
+            {channel.currentShow}
+          </span>
+        </div>
+      </button>
+      {onToggleFavorite && (
+        <FavoriteHeartButton
+          overlay
+          isFavorite={isFavorite}
+          channelName={channel.name}
+          onFocus={onFocusItem}
+          onToggle={() => onToggleFavorite(channel.id, channel.name)}
+          className="absolute top-2.5 right-2.5 z-30"
+        />
+      )}
+    </div>
   );
 });
 
 export function SeriesView({
   layout,
   liveChannels,
+  favoriteIds = [],
   isSyncingPlaylists,
+  onToggleFavorite,
   onOpenDetail,
   onWatchLive,
   onOpenSourcesSettings,
@@ -173,7 +198,9 @@ export function SeriesView({
     [filteredChannels, visibleLimit]
   );
 
+  const favoriteSet = useMemo(() => new Set(favoriteIds), [favoriteIds]);
   const featured = filteredChannels[0] ?? allSeriesChannels[0] ?? null;
+  const isFeaturedSaved = featured ? favoriteSet.has(featured.id) : false;
 
   if (!featured) {
     return (
@@ -246,6 +273,25 @@ export function SeriesView({
               <Info className="h-5 w-5" aria-hidden="true" />
               <span>Schedule &amp; Info</span>
             </button>
+
+            {onToggleFavorite && (
+              <button
+                type="button"
+                onClick={() => onToggleFavorite(featured.id, featured.name)}
+                aria-pressed={isFeaturedSaved}
+                className={`inline-flex min-h-[48px] cursor-pointer items-center gap-2 rounded-full border px-5 py-3 font-body text-base font-semibold transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-[#FF4D6D] whitespace-nowrap ${
+                  isFeaturedSaved
+                    ? 'border-[#FF4D6D]/70 bg-[#FF4D6D]/15 text-[#FF4D6D]'
+                    : 'border-outline bg-surface-container-low text-on-surface hover:border-[#FF4D6D]/70 hover:text-[#FF4D6D]'
+                }`}
+              >
+                <Heart
+                  className={`h-5 w-5 ${isFeaturedSaved ? 'fill-current' : ''}`}
+                  aria-hidden="true"
+                />
+                <span>{isFeaturedSaved ? 'Favorited' : 'Favorite'}</span>
+              </button>
+            )}
           </div>
         </div>
 
@@ -324,8 +370,12 @@ export function SeriesView({
             <ChannelListRow
               key={ch.id}
               channel={ch}
+              isFavorite={favoriteSet.has(ch.id)}
               onPrimaryClick={() => onWatchLive(ch)}
               onFocusItem={() => handleItemFocusNearEnd(idx)}
+              onToggleFavorite={
+                onToggleFavorite ? () => onToggleFavorite(ch.id, ch.name) : undefined
+              }
               onOpenDetail={() => onOpenDetail(ch.id)}
             />
           ))}
@@ -350,6 +400,8 @@ export function SeriesView({
               <SeriesGridCard
                 key={ch.id}
                 channel={ch}
+                isFavorite={favoriteSet.has(ch.id)}
+                onToggleFavorite={onToggleFavorite}
                 onOpenDetail={onOpenDetail}
                 onFocusItem={() => handleItemFocusNearEnd(idx)}
               />

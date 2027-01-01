@@ -5,7 +5,7 @@ import { useBrowseViewMode } from '../hooks/useBrowseViewMode';
 import type { AdaptiveLayoutState } from '../services/windowClassEngine';
 import { BreezyBrandLockup } from './BreezyBrandLogo';
 import { ChannelArtwork } from './ChannelArtwork';
-import { ChannelListRow, ViewModeToggle } from './ChannelListRow';
+import { ChannelListRow, FavoriteHeartButton, ViewModeToggle } from './ChannelListRow';
 
 interface HomeViewProps {
   layout: AdaptiveLayoutState;
@@ -94,7 +94,8 @@ export function HomeView({
     [liveChannels]
   );
 
-  const isHeroSaved = heroChannel ? favoriteIds.includes(heroChannel.id) : false;
+  const favoriteSet = useMemo(() => new Set(favoriteIds), [favoriteIds]);
+  const isHeroSaved = heroChannel ? favoriteSet.has(heroChannel.id) : false;
 
   // Responsive card grid columns derived dynamically from Material 3 Window Size Class
   const rowCols = Math.max(1, Math.min(layout.cardColumns, 4));
@@ -339,9 +340,11 @@ export function HomeView({
                   key={`recent-list-${ch.id}`}
                   channel={ch}
                   isSelected={ch.id === heroChannel.id}
+                  isFavorite={favoriteSet.has(ch.id)}
                   onPrimaryClick={() => onWatchLive(ch)}
                   onFocusItem={() => handlePreviewChannel(ch.id)}
                   onMouseEnterItem={() => handlePreviewChannel(ch.id)}
+                  onToggleFavorite={() => onToggleFavorite(ch.id, ch.name)}
                   onOpenDetail={() => onOpenDetail(ch.id)}
                 />
               ))}
@@ -360,32 +363,44 @@ export function HomeView({
               }
             >
               {recentChannels.map((ch) => (
-                <button
+                <div
                   key={`recent-${ch.id}`}
-                  type="button"
-                  onFocus={() => handlePreviewChannel(ch.id)}
-                  onMouseEnter={() => handlePreviewChannel(ch.id)}
-                  onClick={() => onWatchLive(ch)}
-                  className={`cv-auto-card tv-card group flex cursor-pointer flex-col overflow-hidden rounded-2xl border border-outline bg-surface-container text-left transition-transform duration-150 hover:scale-[1.03] hover:border-primary focus:scale-[1.03] focus:outline-none focus-visible:ring-[3px] focus-visible:ring-primary ${
+                  className={`cv-auto-card tv-card group relative flex flex-col overflow-hidden rounded-2xl border border-outline bg-surface-container transition-transform duration-150 hover:scale-[1.03] hover:border-primary focus-within:border-primary ${
                     compactScroll ? 'w-[240px] shrink-0' : 'h-full'
                   }`}
                 >
-                  <div className="aspect-video w-full">
-                    <ChannelArtwork channel={ch} showLiveBadge showSourceBadge />
-                  </div>
-                  <div className="flex flex-col gap-1 p-3.5 sm:p-4">
-                    <div className="flex items-center justify-between gap-2 font-label text-xs font-semibold text-primary tabular-nums">
-                      <span>CH {ch.number}</span>
-                      <span>{ch.timeLeft}</span>
+                  <button
+                    type="button"
+                    onFocus={() => handlePreviewChannel(ch.id)}
+                    onMouseEnter={() => handlePreviewChannel(ch.id)}
+                    onClick={() => onWatchLive(ch)}
+                    className="flex h-full w-full cursor-pointer flex-col text-left focus:outline-none focus-visible:ring-[3px] focus-visible:ring-primary"
+                  >
+                    <div className="aspect-video w-full">
+                      <ChannelArtwork channel={ch} showLiveBadge showSourceBadge />
                     </div>
-                    <span className="truncate font-headline text-base font-semibold text-on-surface sm:text-lg">
-                      {ch.name}
-                    </span>
-                    <span className="truncate font-body text-xs text-on-surface-variant sm:text-sm">
-                      {ch.currentShow}
-                    </span>
-                  </div>
-                </button>
+                    <div className="flex flex-col gap-1 p-3.5 sm:p-4">
+                      <div className="flex items-center justify-between gap-2 font-label text-xs font-semibold text-primary tabular-nums">
+                        <span>CH {ch.number}</span>
+                        <span>{ch.timeLeft}</span>
+                      </div>
+                      <span className="truncate font-headline text-base font-semibold text-on-surface sm:text-lg">
+                        {ch.name}
+                      </span>
+                      <span className="truncate font-body text-xs text-on-surface-variant sm:text-sm">
+                        {ch.currentShow}
+                      </span>
+                    </div>
+                  </button>
+                  <FavoriteHeartButton
+                    overlay
+                    isFavorite={favoriteSet.has(ch.id)}
+                    channelName={ch.name}
+                    onFocus={() => handlePreviewChannel(ch.id)}
+                    onToggle={() => onToggleFavorite(ch.id, ch.name)}
+                    className="absolute top-2.5 right-2.5 z-30"
+                  />
+                </div>
               ))}
             </div>
           )}
@@ -417,9 +432,11 @@ export function HomeView({
                 key={`live-list-${ch.id}`}
                 channel={ch}
                 isSelected={ch.id === heroChannel.id}
+                isFavorite={favoriteSet.has(ch.id)}
                 onPrimaryClick={() => onWatchLive(ch)}
                 onFocusItem={() => handlePreviewChannel(ch.id)}
                 onMouseEnterItem={() => handlePreviewChannel(ch.id)}
+                onToggleFavorite={() => onToggleFavorite(ch.id, ch.name)}
                 onOpenDetail={() => onOpenDetail(ch.id)}
               />
             ))}
@@ -436,13 +453,9 @@ export function HomeView({
             }
           >
             {liveNowRow.map((ch, idx) => (
-              <button
+              <div
                 key={ch.id}
-                type="button"
-                onFocus={() => handlePreviewChannel(ch.id)}
-                onMouseEnter={() => handlePreviewChannel(ch.id)}
-                onClick={() => onWatchLive(ch)}
-                className={`cv-auto-card tv-card group flex cursor-pointer flex-col overflow-hidden rounded-2xl bg-surface-container text-left transition-transform duration-150 focus:scale-[1.03] focus:outline-none ${
+                className={`cv-auto-card tv-card group relative flex flex-col overflow-hidden rounded-2xl bg-surface-container transition-transform duration-150 focus-within:border-primary ${
                   compactScroll ? 'w-[248px] shrink-0' : 'h-full'
                 } ${
                   idx === 0 && ch.id === heroChannel.id
@@ -450,30 +463,46 @@ export function HomeView({
                     : 'border border-outline hover:scale-[1.03] hover:border-primary'
                 }`}
               >
-                <div className="relative aspect-video w-full">
-                  <ChannelArtwork channel={ch} showLiveBadge showSourceBadge />
-                  {ch.hasEpg && ch.progress > 0 && (
-                    <div className="absolute inset-x-0 bottom-0 z-20 h-1 bg-black/60">
-                      <div
-                        className="h-full bg-primary"
-                        style={{ width: `${ch.progress}%` }}
-                      />
-                    </div>
-                  )}
-                </div>
-                <div className="flex flex-col gap-1 p-3.5 sm:p-4">
-                  <div className="flex items-center justify-between gap-2 font-label text-xs font-semibold text-primary tabular-nums">
-                    <span>CH {ch.number}</span>
-                    <span>{ch.category}</span>
+                <button
+                  type="button"
+                  onFocus={() => handlePreviewChannel(ch.id)}
+                  onMouseEnter={() => handlePreviewChannel(ch.id)}
+                  onClick={() => onWatchLive(ch)}
+                  className="flex h-full w-full cursor-pointer flex-col text-left focus:outline-none focus-visible:ring-[3px] focus-visible:ring-primary"
+                >
+                  <div className="relative aspect-video w-full">
+                    <ChannelArtwork channel={ch} showLiveBadge showSourceBadge />
+                    {ch.hasEpg && ch.progress > 0 && (
+                      <div className="absolute inset-x-0 bottom-0 z-20 h-1 bg-black/60">
+                        <div
+                          className="h-full bg-primary"
+                          style={{ width: `${ch.progress}%` }}
+                        />
+                      </div>
+                    )}
                   </div>
-                  <span className="truncate font-headline text-base font-semibold text-on-surface sm:text-lg">
-                    {ch.name}
-                  </span>
-                  <span className="truncate font-body text-xs text-on-surface-variant sm:text-sm">
-                    {ch.currentShow}
-                  </span>
-                </div>
-              </button>
+                  <div className="flex flex-col gap-1 p-3.5 sm:p-4">
+                    <div className="flex items-center justify-between gap-2 font-label text-xs font-semibold text-primary tabular-nums">
+                      <span>CH {ch.number}</span>
+                      <span>{ch.category}</span>
+                    </div>
+                    <span className="truncate font-headline text-base font-semibold text-on-surface sm:text-lg">
+                      {ch.name}
+                    </span>
+                    <span className="truncate font-body text-xs text-on-surface-variant sm:text-sm">
+                      {ch.currentShow}
+                    </span>
+                  </div>
+                </button>
+                <FavoriteHeartButton
+                  overlay
+                  isFavorite={favoriteSet.has(ch.id)}
+                  channelName={ch.name}
+                  onFocus={() => handlePreviewChannel(ch.id)}
+                  onToggle={() => onToggleFavorite(ch.id, ch.name)}
+                  className="absolute top-2.5 right-2.5 z-30"
+                />
+              </div>
             ))}
           </div>
         )}
@@ -495,9 +524,11 @@ export function HomeView({
                   key={`mv-list-${ch.id}`}
                   channel={ch}
                   isSelected={ch.id === heroChannel.id}
+                  isFavorite={favoriteSet.has(ch.id)}
                   onPrimaryClick={() => onWatchLive(ch)}
                   onFocusItem={() => handlePreviewChannel(ch.id)}
                   onMouseEnterItem={() => handlePreviewChannel(ch.id)}
+                  onToggleFavorite={() => onToggleFavorite(ch.id, ch.name)}
                   onOpenDetail={() => onOpenDetail(ch.id)}
                 />
               ))}
@@ -514,28 +545,40 @@ export function HomeView({
               }
             >
               {movieChannels.map((ch) => (
-                <button
+                <div
                   key={`mv-${ch.id}`}
-                  type="button"
-                  onFocus={() => handlePreviewChannel(ch.id)}
-                  onMouseEnter={() => handlePreviewChannel(ch.id)}
-                  onClick={() => onOpenDetail(ch.id)}
-                  className={`cv-auto-card tv-card group flex cursor-pointer flex-col overflow-hidden rounded-2xl border border-outline bg-surface-container text-left transition-transform duration-150 hover:scale-[1.03] hover:border-primary focus:scale-[1.03] focus:outline-none focus-visible:ring-[3px] focus-visible:ring-primary ${
+                  className={`cv-auto-card tv-card group relative flex flex-col overflow-hidden rounded-2xl border border-outline bg-surface-container transition-transform duration-150 hover:scale-[1.03] hover:border-primary focus-within:border-primary ${
                     compactScroll ? 'w-[240px] shrink-0' : 'h-full'
                   }`}
                 >
-                  <div className="aspect-video w-full">
-                    <ChannelArtwork channel={ch} showSourceBadge />
-                  </div>
-                  <div className="flex flex-col gap-1 p-3.5 sm:p-4">
-                    <span className="truncate font-headline text-base font-semibold text-on-surface sm:text-lg">
-                      {ch.name}
-                    </span>
-                    <span className="truncate font-body text-xs text-on-surface-variant sm:text-sm">
-                      {ch.currentShow}
-                    </span>
-                  </div>
-                </button>
+                  <button
+                    type="button"
+                    onFocus={() => handlePreviewChannel(ch.id)}
+                    onMouseEnter={() => handlePreviewChannel(ch.id)}
+                    onClick={() => onOpenDetail(ch.id)}
+                    className="flex h-full w-full cursor-pointer flex-col text-left focus:outline-none focus-visible:ring-[3px] focus-visible:ring-primary"
+                  >
+                    <div className="aspect-video w-full">
+                      <ChannelArtwork channel={ch} showSourceBadge />
+                    </div>
+                    <div className="flex flex-col gap-1 p-3.5 sm:p-4">
+                      <span className="truncate font-headline text-base font-semibold text-on-surface sm:text-lg">
+                        {ch.name}
+                      </span>
+                      <span className="truncate font-body text-xs text-on-surface-variant sm:text-sm">
+                        {ch.currentShow}
+                      </span>
+                    </div>
+                  </button>
+                  <FavoriteHeartButton
+                    overlay
+                    isFavorite={favoriteSet.has(ch.id)}
+                    channelName={ch.name}
+                    onFocus={() => handlePreviewChannel(ch.id)}
+                    onToggle={() => onToggleFavorite(ch.id, ch.name)}
+                    className="absolute top-2.5 right-2.5 z-30"
+                  />
+                </div>
               ))}
             </div>
           )}
@@ -558,9 +601,11 @@ export function HomeView({
                   key={`ns-list-${ch.id}`}
                   channel={ch}
                   isSelected={ch.id === heroChannel.id}
+                  isFavorite={favoriteSet.has(ch.id)}
                   onPrimaryClick={() => onWatchLive(ch)}
                   onFocusItem={() => handlePreviewChannel(ch.id)}
                   onMouseEnterItem={() => handlePreviewChannel(ch.id)}
+                  onToggleFavorite={() => onToggleFavorite(ch.id, ch.name)}
                   onOpenDetail={() => onOpenDetail(ch.id)}
                 />
               ))}
@@ -577,31 +622,43 @@ export function HomeView({
               }
             >
               {newsSportsRow.map((ch) => (
-                <button
+                <div
                   key={`ns-${ch.id}`}
-                  type="button"
-                  onFocus={() => handlePreviewChannel(ch.id)}
-                  onMouseEnter={() => handlePreviewChannel(ch.id)}
-                  onClick={() => onWatchLive(ch)}
-                  className={`cv-auto-card tv-card group flex cursor-pointer flex-col overflow-hidden rounded-2xl border border-outline bg-surface-container text-left transition-transform duration-150 hover:scale-[1.03] hover:border-primary focus:scale-[1.03] focus:outline-none focus-visible:ring-[3px] focus-visible:ring-primary ${
+                  className={`cv-auto-card tv-card group relative flex flex-col overflow-hidden rounded-2xl border border-outline bg-surface-container transition-transform duration-150 hover:scale-[1.03] hover:border-primary focus-within:border-primary ${
                     compactScroll ? 'w-[240px] shrink-0' : 'h-full'
                   }`}
                 >
-                  <div className="aspect-video w-full">
-                    <ChannelArtwork channel={ch} showLiveBadge showSourceBadge />
-                  </div>
-                  <div className="flex flex-col gap-1 p-3.5 sm:p-4">
-                    <span className="font-label text-xs font-semibold text-primary">
-                      {ch.category} · CH {ch.number}
-                    </span>
-                    <span className="truncate font-headline text-base font-semibold text-on-surface sm:text-lg">
-                      {ch.name}
-                    </span>
-                    <span className="truncate font-body text-xs text-on-surface-variant sm:text-sm">
-                      {ch.currentShow}
-                    </span>
-                  </div>
-                </button>
+                  <button
+                    type="button"
+                    onFocus={() => handlePreviewChannel(ch.id)}
+                    onMouseEnter={() => handlePreviewChannel(ch.id)}
+                    onClick={() => onWatchLive(ch)}
+                    className="flex h-full w-full cursor-pointer flex-col text-left focus:outline-none focus-visible:ring-[3px] focus-visible:ring-primary"
+                  >
+                    <div className="aspect-video w-full">
+                      <ChannelArtwork channel={ch} showLiveBadge showSourceBadge />
+                    </div>
+                    <div className="flex flex-col gap-1 p-3.5 sm:p-4">
+                      <span className="font-label text-xs font-semibold text-primary">
+                        {ch.category} · CH {ch.number}
+                      </span>
+                      <span className="truncate font-headline text-base font-semibold text-on-surface sm:text-lg">
+                        {ch.name}
+                      </span>
+                      <span className="truncate font-body text-xs text-on-surface-variant sm:text-sm">
+                        {ch.currentShow}
+                      </span>
+                    </div>
+                  </button>
+                  <FavoriteHeartButton
+                    overlay
+                    isFavorite={favoriteSet.has(ch.id)}
+                    channelName={ch.name}
+                    onFocus={() => handlePreviewChannel(ch.id)}
+                    onToggle={() => onToggleFavorite(ch.id, ch.name)}
+                    className="absolute top-2.5 right-2.5 z-30"
+                  />
+                </div>
               ))}
             </div>
           )}
@@ -624,9 +681,11 @@ export function HomeView({
                   key={`ek-list-${ch.id}`}
                   channel={ch}
                   isSelected={ch.id === heroChannel.id}
+                  isFavorite={favoriteSet.has(ch.id)}
                   onPrimaryClick={() => onWatchLive(ch)}
                   onFocusItem={() => handlePreviewChannel(ch.id)}
                   onMouseEnterItem={() => handlePreviewChannel(ch.id)}
+                  onToggleFavorite={() => onToggleFavorite(ch.id, ch.name)}
                   onOpenDetail={() => onOpenDetail(ch.id)}
                 />
               ))}
@@ -643,31 +702,43 @@ export function HomeView({
               }
             >
               {entertainmentKidsRow.map((ch) => (
-                <button
+                <div
                   key={`ek-${ch.id}`}
-                  type="button"
-                  onFocus={() => handlePreviewChannel(ch.id)}
-                  onMouseEnter={() => handlePreviewChannel(ch.id)}
-                  onClick={() => onOpenDetail(ch.id)}
-                  className={`cv-auto-card tv-card group flex cursor-pointer flex-col overflow-hidden rounded-2xl border border-outline bg-surface-container text-left transition-transform duration-150 hover:scale-[1.03] hover:border-primary focus:scale-[1.03] focus:outline-none focus-visible:ring-[3px] focus-visible:ring-primary ${
+                  className={`cv-auto-card tv-card group relative flex flex-col overflow-hidden rounded-2xl border border-outline bg-surface-container transition-transform duration-150 hover:scale-[1.03] hover:border-primary focus-within:border-primary ${
                     compactScroll ? 'w-[240px] shrink-0' : 'h-full'
                   }`}
                 >
-                  <div className="aspect-video w-full">
-                    <ChannelArtwork channel={ch} showSourceBadge />
-                  </div>
-                  <div className="flex flex-col gap-1 p-3.5 sm:p-4">
-                    <span className="font-label text-xs font-semibold text-primary">
-                      {ch.category} · CH {ch.number}
-                    </span>
-                    <span className="truncate font-headline text-base font-semibold text-on-surface sm:text-lg">
-                      {ch.name}
-                    </span>
-                    <span className="truncate font-body text-xs text-on-surface-variant sm:text-sm">
-                      {ch.currentShow}
-                    </span>
-                  </div>
-                </button>
+                  <button
+                    type="button"
+                    onFocus={() => handlePreviewChannel(ch.id)}
+                    onMouseEnter={() => handlePreviewChannel(ch.id)}
+                    onClick={() => onOpenDetail(ch.id)}
+                    className="flex h-full w-full cursor-pointer flex-col text-left focus:outline-none focus-visible:ring-[3px] focus-visible:ring-primary"
+                  >
+                    <div className="aspect-video w-full">
+                      <ChannelArtwork channel={ch} showSourceBadge />
+                    </div>
+                    <div className="flex flex-col gap-1 p-3.5 sm:p-4">
+                      <span className="font-label text-xs font-semibold text-primary">
+                        {ch.category} · CH {ch.number}
+                      </span>
+                      <span className="truncate font-headline text-base font-semibold text-on-surface sm:text-lg">
+                        {ch.name}
+                      </span>
+                      <span className="truncate font-body text-xs text-on-surface-variant sm:text-sm">
+                        {ch.currentShow}
+                      </span>
+                    </div>
+                  </button>
+                  <FavoriteHeartButton
+                    overlay
+                    isFavorite={favoriteSet.has(ch.id)}
+                    channelName={ch.name}
+                    onFocus={() => handlePreviewChannel(ch.id)}
+                    onToggle={() => onToggleFavorite(ch.id, ch.name)}
+                    className="absolute top-2.5 right-2.5 z-30"
+                  />
+                </div>
               ))}
             </div>
           )}

@@ -5,8 +5,8 @@
         <color android:color="#0B0D12" />
     </item>
     <item
-        android:width="180dp"
-        android:height="180dp"
+        android:width="220dp"
+        android:height="220dp"
         android:gravity="center"
-        android:drawable="@drawable/splash_vector_logo" />
+        android:drawable="@drawable/ic_launcher_foreground_art" />
 </layer-list>
