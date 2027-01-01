@@ -103,9 +103,41 @@
   display: none;
 }
 
-/* Fire TV / Firestick only: clean 100% menu viewport framing & D-pad focus scroll margins */
+/* Fire TV / Firestick only: 100% menu viewport framing, D-pad scroll margins & 60fps GPU fast-path */
 html.tv-mode {
   overflow-x: hidden;
+}
+
+/* Disable expensive real-time backdrop blurs & heavy full-screen radial repaints on Firestick GPUs */
+html.tv-mode .backdrop-blur-xl,
+html.tv-mode .backdrop-blur-md,
+html.tv-mode .backdrop-blur-sm {
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+}
+
+html.tv-mode .ambient-bleed,
+html.tv-mode .tv-grid-sheen {
+  display: none !important;
+}
+
+html.tv-mode .tv-logo-img {
+  filter: none !important;
+}
+
+html.tv-mode .tv-focus-card {
+  box-shadow: 0 0 0 3px #00d4ff !important;
+}
+
+/* Skip off-screen layout & paint work while scrolling long channel grids & EPG lists on Firestick */
+html.tv-mode .tv-card {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 190px;
+}
+
+html.tv-mode .tv-row {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 96px;
 }
 
 html.tv-mode button,
@@ -116,6 +148,7 @@ html.tv-mode input {
 
 html.tv-mode .tv-rail {
   scrollbar-width: none;
+  contain: layout style;
 }
 
 html.tv-mode .tv-rail::-webkit-scrollbar {

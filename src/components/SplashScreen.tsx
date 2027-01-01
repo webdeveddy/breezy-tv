@@ -19,8 +19,8 @@ export function SplashScreen({ ready = false, onDismiss }: SplashScreenProps) {
       typeof window !== 'undefined' &&
       window.matchMedia('(prefers-reduced-motion: reduce)').matches;
 
-    const fadeDelay = prefersReduced ? 120 : ready ? 220 : 380;
-    const closeDelay = prefersReduced ? 200 : ready ? 360 : 540;
+    const fadeDelay = prefersReduced ? 80 : ready ? 140 : 300;
+    const closeDelay = prefersReduced ? 150 : ready ? 240 : 440;
 
     const fadeTimer = window.setTimeout(() => setFading(true), fadeDelay);
     const doneTimer = window.setTimeout(() => onDismiss(), closeDelay);

@@ -213,7 +213,7 @@ export function MoviesView({
                 key={ch.id}
                 type="button"
                 onClick={() => onOpenDetail(ch.id)}
-                className="group flex h-full cursor-pointer flex-col overflow-hidden rounded-2xl border border-outline bg-surface-container text-left transition-transform duration-150 hover:scale-[1.03] hover:border-primary focus:scale-[1.03] focus:outline-none focus-visible:ring-[3px] focus-visible:ring-primary"
+                className="tv-card group flex h-full cursor-pointer flex-col overflow-hidden rounded-2xl border border-outline bg-surface-container text-left transition-transform duration-150 hover:scale-[1.03] hover:border-primary focus:scale-[1.03] focus:outline-none focus-visible:ring-[3px] focus-visible:ring-primary"
               >
                 <div className="aspect-video w-full">
                   <ChannelArtwork channel={ch} showLiveBadge showSourceBadge />

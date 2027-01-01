@@ -85,7 +85,7 @@ jobs:
             if (!xml.includes("android:usesCleartextTraffic")) {
               xml = xml.replace(
                 "<application",
-                "<application\n        android:usesCleartextTraffic=\"true\"\n        android:resizeableActivity=\"true\"\n        android:banner=\"@drawable/tv_banner\""
+                "<application\n        android:usesCleartextTraffic=\"true\"\n        android:hardwareAccelerated=\"true\"\n        android:resizeableActivity=\"true\"\n        android:banner=\"@drawable/tv_banner\""
               );
             }
 

@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { memo, startTransition, useMemo, useState } from 'react';
 import { Bell, BellRing, Play, Radio, RefreshCw, SlidersHorizontal } from 'lucide-react';
 import type { LiveChannel } from '../data/catalog';
 import { isLogoFailed, markLogoFailed } from '../services/m3uParser';
@@ -27,7 +27,7 @@ const CATEGORIES = [
   'Entertainment',
 ] as const;
 
-function ChannelBadge({ channel }: { channel: LiveChannel }) {
+const ChannelBadge = memo(function ChannelBadge({ channel }: { channel: LiveChannel }) {
   const [imgFailed, setImgFailed] = useState(isLogoFailed(channel.logo));
 
   if (channel.logo && !imgFailed) {
@@ -54,7 +54,7 @@ function ChannelBadge({ channel }: { channel: LiveChannel }) {
       {channel.code}
     </span>
   );
-}
+});
 
 export function LiveTvView({
   layout,
@@ -67,7 +67,7 @@ export function LiveTvView({
   onOpenSourcesSettings,
   onRefreshSources,
 }: LiveTvViewProps) {
-  const pageSize = layout.isLowRam ? 14 : 24;
+  const pageSize = layout.isLowRam ? 14 : layout.isTvMode ? 18 : 24;
   const [activeCategory, setActiveCategory] =
     useState<(typeof CATEGORIES)[number]>('All Channels');
   const [selectedChannelId, setSelectedChannelId] = useState<string>(
@@ -620,7 +620,7 @@ export function LiveTvView({
             return (
               <div
                 key={ch.id}
-                className="grid grid-cols-1 items-stretch gap-3 lg:grid-cols-12 lg:gap-4"
+                className="tv-row grid grid-cols-1 items-stretch gap-3 lg:grid-cols-12 lg:gap-4"
               >
                 {/* Channel Cell */}
                 <button
@@ -631,8 +631,10 @@ export function LiveTvView({
                     onWatchLive(ch);
                   }}
                   onFocus={() => {
-                    setSelectedChannelId(ch.id);
-                    setSelectedShow(null);
+                    startTransition(() => {
+                      setSelectedChannelId(ch.id);
+                      setSelectedShow(null);
+                    });
                   }}
                   className={`flex cursor-pointer items-center gap-3.5 rounded-2xl border p-4 text-left transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-primary lg:col-span-3 ${
                     isSelectedChannel
@@ -678,13 +680,15 @@ export function LiveTvView({
                       key={`${ch.id}-${idx}`}
                       type="button"
                       onFocus={() => {
-                        setSelectedChannelId(ch.id);
-                        setSelectedShow({
-                          channelId: ch.id,
-                          title: prog.title,
-                          time: prog.isLive ? ch.timeSlot : prog.time,
-                          description: prog.description,
-                          progress: prog.progress ?? 0,
+                        startTransition(() => {
+                          setSelectedChannelId(ch.id);
+                          setSelectedShow({
+                            channelId: ch.id,
+                            title: prog.title,
+                            time: prog.isLive ? ch.timeSlot : prog.time,
+                            description: prog.description,
+                            progress: prog.progress ?? 0,
+                          });
                         });
                       }}
                       onClick={() => {

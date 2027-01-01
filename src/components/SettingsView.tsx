@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
-import { GitBranch, Mic, Radio, RefreshCw, SlidersHorizontal, Smartphone, Tv, User } from 'lucide-react';
-import type { CellularQualityCap, SettingsState } from '../data/catalog';
+import { GitBranch, Mic, Moon, Radio, RefreshCw, SlidersHorizontal, Smartphone, Tv, User } from 'lucide-react';
+import type { CellularQualityCap, SettingsState, SleepTimerMinutes } from '../data/catalog';
 import type { CustomPlaylistSource } from '../data/defaultSources';
 import { FIRE_REMOTE_SHORTCUTS } from '../services/fireTvRemote';
 import {
@@ -42,6 +42,8 @@ interface SettingsViewProps {
   duplicateMergedCount: number;
   onToggleSetting: (key: BooleanSettingKey) => void;
   onSetCellularCap: (cap: CellularQualityCap) => void;
+  onSetSleepTimer: (minutes: SleepTimerMinutes) => void;
+  sleepTimerRemainingSec?: number | null;
   onToggleDefaultSource: (sourceId: string) => void;
   onToggleEpgFeed: (feedId: string) => void;
   onAddCustomSource: (source: CustomPlaylistSource) => void;
@@ -116,6 +118,15 @@ const CELLULAR_CAP_OPTIONS: { id: CellularQualityCap; label: string; hint: strin
   { id: '480p', label: '480p Saver', hint: 'Lowest data' },
 ];
 
+const SLEEP_TIMER_OPTIONS: { minutes: SleepTimerMinutes; label: string; hint: string }[] = [
+  { minutes: 0, label: 'Off', hint: 'Disabled' },
+  { minutes: 30, label: '30m', hint: '30 min' },
+  { minutes: 60, label: '60m', hint: '1 hour' },
+  { minutes: 90, label: '90m', hint: '1.5 hrs' },
+  { minutes: 120, label: '120m', hint: '2 hours' },
+  { minutes: 180, label: '180m', hint: '3 hours' },
+];
+
 export function SettingsView({
   layout,
   initialTab = 'general',
@@ -131,6 +142,8 @@ export function SettingsView({
   duplicateMergedCount,
   onToggleSetting,
   onSetCellularCap,
+  onSetSleepTimer,
+  sleepTimerRemainingSec,
   onToggleDefaultSource,
   onToggleEpgFeed,
   onAddCustomSource,
@@ -404,6 +417,68 @@ export function SettingsView({
                 enabled={settings.autoplayNext}
                 onToggle={() => onToggleSetting('autoplayNext')}
               />
+              {/* Sleep Timer Auto-Shutdown */}
+              <div className="flex flex-col gap-3 rounded-2xl border border-outline bg-surface-container-low p-4">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <Moon className="h-5 w-5 text-primary" aria-hidden="true" />
+                    <span className="font-headline text-[18px] font-semibold text-on-surface sm:text-[20px]">
+                      Sleep Timer
+                    </span>
+                  </div>
+                  <span
+                    className={`rounded-full px-3 py-1 font-label text-xs font-semibold tabular-nums whitespace-nowrap ${
+                      settings.sleepTimerMinutes > 0
+                        ? 'bg-primary text-on-primary'
+                        : 'border border-outline bg-surface-container-high text-on-surface-variant'
+                    }`}
+                  >
+                    {settings.sleepTimerMinutes === 0
+                      ? 'Off'
+                      : sleepTimerRemainingSec && sleepTimerRemainingSec > 0
+                        ? `${Math.ceil(sleepTimerRemainingSec / 60)}m left`
+                        : `${settings.sleepTimerMinutes} min`}
+                  </span>
+                </div>
+                <span className="font-body text-sm text-on-surface-variant">
+                  {settings.sleepTimerMinutes === 0
+                    ? 'Automatically stop streaming after a set duration'
+                    : `Automatically shuts down streaming after ${settings.sleepTimerMinutes} minutes of playback`}
+                </span>
+                <div
+                  role="radiogroup"
+                  aria-label="Sleep timer duration"
+                  className="grid grid-cols-3 gap-2 sm:grid-cols-6"
+                >
+                  {SLEEP_TIMER_OPTIONS.map((opt) => {
+                    const selected = settings.sleepTimerMinutes === opt.minutes;
+                    return (
+                      <button
+                        key={opt.minutes}
+                        type="button"
+                        role="radio"
+                        aria-checked={selected}
+                        onClick={() => onSetSleepTimer(opt.minutes)}
+                        className={`flex min-h-[48px] cursor-pointer flex-col items-center justify-center rounded-xl border px-2 py-2 text-center transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-primary ${
+                          selected
+                            ? 'border-primary bg-primary text-on-primary'
+                            : 'border-outline bg-surface-container text-on-surface hover:border-primary'
+                        }`}
+                      >
+                        <span className="font-label text-xs font-bold sm:text-sm">{opt.label}</span>
+                        <span
+                          className={`font-body text-[11px] ${
+                            selected ? 'text-on-primary/80' : 'text-on-surface-variant'
+                          }`}
+                        >
+                          {opt.hint}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
               <SettingToggleRow
                 title="Match Frame Rate"
                 description="Sync display refresh rate to 24p cinema"

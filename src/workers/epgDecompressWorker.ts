@@ -9,6 +9,8 @@ interface WorkerFeedInput {
   id: string;
   url: string;
   backupUrl?: string;
+  preloadedBuffer?: ArrayBuffer;
+  usedBackup?: boolean;
 }
 
 interface WorkerRequest {
@@ -80,23 +82,30 @@ async function streamParseGzipXmltv(
   url: string,
   allowedLower: Set<string>,
   nowMs: number,
-  programmes: Record<string, ParsedProgramme[]>
+  programmes: Record<string, ParsedProgramme[]>,
+  preloadedBuffer?: ArrayBuffer
 ): Promise<number> {
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 14_000);
   let matched = 0;
 
   try {
-    const res = await fetch(url, { signal: controller.signal });
-    if (!res.ok || !res.body) {
-      throw new Error(`HTTP ${res.status}`);
+    let rawStream: ReadableStream<Uint8Array>;
+    if (preloadedBuffer) {
+      rawStream = new Blob([preloadedBuffer]).stream();
+    } else {
+      const res = await fetch(url, { signal: controller.signal });
+      if (!res.ok || !res.body) {
+        throw new Error(`HTTP ${res.status}`);
+      }
+      rawStream = res.body;
     }
 
     const isGzip = url.toLowerCase().endsWith('.gz');
     const stream =
       isGzip && typeof DecompressionStream !== 'undefined'
-        ? res.body.pipeThrough(new DecompressionStream('gzip'))
-        : res.body;
+        ? rawStream.pipeThrough(new DecompressionStream('gzip'))
+        : rawStream;
 
     const reader = stream.getReader();
     const decoder = new TextDecoder('utf-8');
@@ -168,11 +177,17 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
   await Promise.allSettled(
     feeds.map(async (feed) => {
       try {
-        const count = await streamParseGzipXmltv(feed.url, allowedLower, nowMs, programmes);
+        const count = await streamParseGzipXmltv(
+          feed.url,
+          allowedLower,
+          nowMs,
+          programmes,
+          feed.preloadedBuffer
+        );
         feedResults.push({
           feedId: feed.id,
           sourceUrl: feed.url,
-          usedBackup: false,
+          usedBackup: Boolean(feed.usedBackup),
           programCount: count,
         });
       } catch (primaryErr) {

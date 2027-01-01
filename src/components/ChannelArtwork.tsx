@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { memo, useState } from 'react';
 import type { LiveChannel } from '../data/catalog';
 import { isLogoFailed, markLogoFailed } from '../services/m3uParser';
 
@@ -28,9 +28,9 @@ const CATEGORY_GLOW: Record<LiveChannel['category'], string> = {
 /**
  * Renders real channel logo artwork from verified M3U feeds, or a crisp
  * Dark Obsidian + Electric Cyan broadcast monogram tile when no logo URL exists.
- * Zero dummy stock photography.
+ * Memoized for locked 60fps D-pad scrolling on Firestick.
  */
-export function ChannelArtwork({
+export const ChannelArtwork = memo(function ChannelArtwork({
   channel,
   variant = 'card',
   showLiveBadge = false,
@@ -63,10 +63,10 @@ export function ChannelArtwork({
       className={`relative flex h-full w-full items-center justify-center overflow-hidden ${paddingClass} ${className}`}
       style={{ background: CATEGORY_GLOW[channel.category] }}
     >
-      {/* Subtle broadcast grid sheen */}
+      {/* Subtle broadcast grid sheen (automatically skipped in Fire TV fast-path) */}
       <div
         aria-hidden="true"
-        className="pointer-events-none absolute inset-0 opacity-[0.07]"
+        className="tv-grid-sheen pointer-events-none absolute inset-0 opacity-[0.07]"
         style={{
           backgroundImage:
             'linear-gradient(to right, rgba(255,255,255,0.4) 1px, transparent 1px), linear-gradient(to bottom, rgba(255,255,255,0.4) 1px, transparent 1px)',
@@ -85,7 +85,7 @@ export function ChannelArtwork({
             markLogoFailed(logoUrl);
             setFailedUrl(logoUrl);
           }}
-          className={`relative z-10 ${logoMaxClass} object-contain drop-shadow-[0_10px_24px_rgba(0,0,0,0.65)]`}
+          className={`tv-logo-img relative z-10 ${logoMaxClass} object-contain drop-shadow-[0_10px_24px_rgba(0,0,0,0.65)]`}
         />
       ) : (
         <div className="relative z-10 flex flex-col items-center gap-1.5 text-center">
@@ -107,7 +107,7 @@ export function ChannelArtwork({
       )}
 
       {showLiveBadge && (
-        <div className="absolute top-3 left-3 z-20 inline-flex items-center gap-1.5 rounded-full border border-outline/80 bg-surface/90 px-2.5 py-1 backdrop-blur-md">
+        <div className="absolute top-3 left-3 z-20 inline-flex items-center gap-1.5 rounded-full border border-outline/80 bg-surface/95 px-2.5 py-1 backdrop-blur-md">
           <span className="h-2 w-2 rounded-full bg-live" aria-hidden="true" />
           <span className="font-label text-[11px] font-bold tracking-wide text-on-surface">
             LIVE
@@ -116,10 +116,10 @@ export function ChannelArtwork({
       )}
 
       {showSourceBadge && channel.sourceName && (
-        <span className="absolute right-3 bottom-3 z-20 max-w-[65%] truncate rounded-md border border-outline/80 bg-surface/90 px-2.5 py-1 font-label text-[11px] font-semibold text-primary backdrop-blur-md">
+        <span className="absolute right-3 bottom-3 z-20 max-w-[65%] truncate rounded-md border border-outline/80 bg-surface/95 px-2.5 py-1 font-label text-[11px] font-semibold text-primary backdrop-blur-md">
           {channel.sourceName}
         </span>
       )}
     </div>
   );
-}
+});

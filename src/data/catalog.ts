@@ -55,6 +55,10 @@ export interface LiveChannel {
 
 export type CellularQualityCap = 'auto' | 'unlimited' | '720p' | '480p';
 
+export type SleepTimerMinutes = 0 | 30 | 60 | 90 | 120 | 180;
+
+export const SLEEP_TIMER_PRESETS: readonly SleepTimerMinutes[] = [0, 30, 60, 90, 120, 180];
+
 export interface SettingsState {
   hdrStreaming: boolean;
   autoResolution: boolean;
@@ -62,6 +66,7 @@ export interface SettingsState {
   autoStreamSpeed: boolean;
   cellularQualityCap: CellularQualityCap;
   warnOnMobileData: boolean;
+  sleepTimerMinutes: SleepTimerMinutes;
   autoplayNext: boolean;
   matchFrameRate: boolean;
   dolbyAtmos: boolean;
@@ -76,6 +81,7 @@ export const DEFAULT_SETTINGS: SettingsState = {
   autoStreamSpeed: true,
   cellularQualityCap: '720p',
   warnOnMobileData: true,
+  sleepTimerMinutes: 0,
   autoplayNext: true,
   matchFrameRate: false,
   dolbyAtmos: true,

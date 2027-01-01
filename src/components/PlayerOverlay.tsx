@@ -8,6 +8,7 @@ import {
   Lock,
   Maximize2,
   Minimize2,
+  Moon,
   Pause,
   PictureInPicture2,
   Play,
@@ -39,7 +40,13 @@ import {
   type DeviceDisplayProfile,
   type NetworkSpeedProfile,
 } from '../services/adaptiveDisplayEngine';
-import type { LiveChannel, SettingsState, StreamSource } from '../data/catalog';
+import {
+  SLEEP_TIMER_PRESETS,
+  type LiveChannel,
+  type SettingsState,
+  type SleepTimerMinutes,
+  type StreamSource,
+} from '../data/catalog';
 import {
   COMPLETION_THRESHOLD_PERCENT,
   formatTimecode,
@@ -92,10 +99,13 @@ interface PlayerOverlayProps {
   onStreamDead?: (url: string, title: string) => void;
   onChannelStep?: (delta: 1 | -1) => void;
   onActivateVoiceSearch?: () => void;
+  sleepTimerRemainingSec?: number | null;
+  onSetSleepTimer?: (minutes: SleepTimerMinutes) => void;
+  onExtendSleepTimer?: (extraMinutes: number) => void;
   onClose: () => void;
 }
 
-type ActiveDrawer = null | 'quality' | 'audio' | 'subtitles' | 'external';
+type ActiveDrawer = null | 'quality' | 'audio' | 'subtitles' | 'sleep' | 'external';
 
 interface QualityOption {
   levelIndex: number; // -1 = Auto
@@ -116,6 +126,7 @@ interface NativePlayerBridge {
   enterPiP?: () => boolean;
   setPlaybackActive?: (active: boolean) => void;
   setOrientation?: (mode: 'landscape' | 'portrait' | 'sensor') => void;
+  hasNativeProxy?: () => boolean;
 }
 
 const ASPECT_LABELS: Record<AspectMode, string> = {
@@ -134,6 +145,22 @@ function getNativeBridge(): NativePlayerBridge | undefined {
   return window.BreezyFireRemote as (typeof window.BreezyFireRemote & NativePlayerBridge) | undefined;
 }
 
+function formatSleepCountdown(seconds: number, compact = false): string {
+  const safe = Math.max(0, Math.floor(seconds));
+  const hrs = Math.floor(safe / 3600);
+  const mins = Math.floor((safe % 3600) / 60);
+  const secs = safe % 60;
+  if (compact) {
+    if (hrs > 0) return `${hrs}h ${String(mins).padStart(2, '0')}m`;
+    if (mins > 0) return `${mins}m ${String(secs).padStart(2, '0')}s`;
+    return `${secs}s`;
+  }
+  if (hrs > 0) {
+    return `${hrs}:${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+  }
+  return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+}
+
 export function PlayerOverlay({
   layout,
   session,
@@ -145,6 +172,9 @@ export function PlayerOverlay({
   onStreamDead,
   onChannelStep,
   onActivateVoiceSearch,
+  sleepTimerRemainingSec = null,
+  onSetSleepTimer,
+  onExtendSleepTimer,
   onClose,
 }: PlayerOverlayProps) {
   const videoRef = useRef<HTMLVideoElement | null>(null);
@@ -548,22 +578,32 @@ export function PlayerOverlay({
       }
     };
 
+    const hasNativeProxy = Boolean(getNativeBridge()?.hasNativeProxy?.());
+    const isHttpStream =
+      currentSource.url.startsWith('https://') || currentSource.url.startsWith('http://');
+    const isNativeApp =
+      Boolean(getNativeBridge()) ||
+      (typeof window !== 'undefined' &&
+        (window.location.protocol === 'capacitor:' || window.location.protocol === 'file:'));
+
     if (currentSource.type === 'hls' && Hls.isSupported()) {
-      const isNativeApp =
-        Boolean(getNativeBridge()) ||
-        (typeof window !== 'undefined' &&
-          (window.location.protocol === 'capacitor:' || window.location.protocol === 'file:'));
       const canProxyInWeb =
         !isNativeApp &&
+        !hasNativeProxy &&
         !useCorsProxy &&
-        (currentSource.url.startsWith('https://') || currentSource.url.startsWith('http://')) &&
+        isHttpStream &&
         !/^https?:\/\/(localhost|127\.|10\.|192\.168\.|172\.(1[6-9]|2\d|3[0-1])\.|[^/]*\.local)/i.test(
           currentSource.url
         );
 
-      const resolvedStreamUrl = useCorsProxy
-        ? `/api/stream/proxy?url=${encodeURIComponent(currentSource.url)}`
-        : currentSource.url;
+      // On Firestick / Android APK, route directly through the built-in same-origin native proxy
+      // to eliminate WebView CORS, 302 redirect, and mixed-content blocks on the very first attempt.
+      const resolvedStreamUrl =
+        hasNativeProxy && isHttpStream
+          ? `/__native_proxy?mode=hls&url=${encodeURIComponent(currentSource.url)}`
+          : useCorsProxy
+            ? `/api/stream/proxy?url=${encodeURIComponent(currentSource.url)}`
+            : currentSource.url;
 
       const scheduleNetworkRetry = (
         hlsInstance: Hls,
@@ -624,22 +664,30 @@ export function PlayerOverlay({
       const hls = new Hls({
         enableWorker: true,
         lowLatencyMode: false,
+        startFragPrefetch: true,
+        testBandwidth: false,
         liveSyncDurationCount: 3,
-        liveMaxLatencyDurationCount: 8,
+        liveMaxLatencyDurationCount: 7,
         startLevel: -1,
         capLevelToPlayerSize: settings.autoResolution,
         maxBufferLength: layout.isLowRam
-          ? Math.min(adaptiveDecision.recommendedBufferSec, 15)
-          : adaptiveDecision.recommendedBufferSec,
-        maxMaxBufferLength: layout.isLowRam ? 24 : 45,
-        backBufferLength: layout.isLowRam ? 8 : 15,
+          ? Math.min(adaptiveDecision.recommendedBufferSec, 12)
+          : layout.isTvMode
+            ? Math.min(adaptiveDecision.recommendedBufferSec, 18)
+            : adaptiveDecision.recommendedBufferSec,
+        maxMaxBufferLength: layout.isLowRam ? 20 : layout.isTvMode ? 30 : 45,
+        backBufferLength: layout.isLowRam || layout.isTvMode ? 6 : 15,
         maxBufferHole: 0.5,
-        manifestLoadingTimeOut: 9000,
-        manifestLoadingMaxRetry: canProxyInWeb ? 0 : 1,
-        levelLoadingTimeOut: 9000,
-        levelLoadingMaxRetry: canProxyInWeb ? 0 : 1,
-        fragLoadingTimeOut: 10000,
-        fragLoadingMaxRetry: 2,
+        maxStarvationDelay: 2,
+        maxLoadingDelay: 2,
+        nudgeOffset: 0.1,
+        nudgeMaxRetry: 5,
+        manifestLoadingTimeOut: hasNativeProxy ? 14000 : 9000,
+        manifestLoadingMaxRetry: canProxyInWeb ? 0 : 2,
+        levelLoadingTimeOut: hasNativeProxy ? 14000 : 9000,
+        levelLoadingMaxRetry: canProxyInWeb ? 0 : 2,
+        fragLoadingTimeOut: hasNativeProxy ? 15000 : 10000,
+        fragLoadingMaxRetry: 3,
         abrBandWidthFactor: adaptiveDecision.abrBandwidthFactor,
         abrEwmaFastLive: 3.0,
         abrEwmaSlowLive: 9.0,
@@ -786,8 +834,15 @@ export function PlayerOverlay({
           );
         }
       });
-    } else if (video.canPlayType('application/vnd.apple.mpegurl')) {
-      video.src = currentSource.url;
+    } else if (
+      currentSource.type === 'mp4' ||
+      video.canPlayType('application/vnd.apple.mpegurl')
+    ) {
+      const directUrl =
+        hasNativeProxy && isHttpStream
+          ? `/__native_proxy?mode=${currentSource.type === 'hls' ? 'hls' : 'raw'}&url=${encodeURIComponent(currentSource.url)}`
+          : currentSource.url;
+      video.src = directUrl;
       video.addEventListener(
         'loadedmetadata',
         () => {
@@ -965,13 +1020,20 @@ export function PlayerOverlay({
       }
     };
 
+    const onSleepShutdown = () => {
+      persistProgressNow();
+      cleanupMediaEngine();
+    };
+
     window.addEventListener('breezy-audio-interrupt', onAudioInterrupt);
     window.addEventListener('breezy-pip-action', onPipAction);
+    window.addEventListener('breezy-sleep-shutdown', onSleepShutdown);
     return () => {
       window.removeEventListener('breezy-audio-interrupt', onAudioInterrupt);
       window.removeEventListener('breezy-pip-action', onPipAction);
+      window.removeEventListener('breezy-sleep-shutdown', onSleepShutdown);
     };
-  }, [flashSeekBadge, handleExit, persistProgressNow]);
+  }, [cleanupMediaEngine, flashSeekBadge, handleExit, persistProgressNow]);
 
   // Background pause (respects active Web/Native PiP so PiP keeps playing)
   useEffect(() => {
@@ -1014,6 +1076,18 @@ export function PlayerOverlay({
       if (rippleTimerRef.current) window.clearTimeout(rippleTimerRef.current);
     };
   }, [wakeOsd]);
+
+  // Focus active/first option when a contextual player drawer (Sleep Timer, Quality, Audio, CC, External) opens
+  useEffect(() => {
+    if (!activeDrawer) return;
+    requestAnimationFrame(() => {
+      const drawer = document.querySelector<HTMLElement>('[data-player-drawer="true"]');
+      const btn =
+        drawer?.querySelector<HTMLElement>('button[aria-pressed="true"]') ??
+        drawer?.querySelector<HTMLElement>('button:not([disabled])');
+      btn?.focus();
+    });
+  }, [activeDrawer]);
 
   const togglePlayPause = useCallback(() => {
     const video = videoRef.current;
@@ -1082,6 +1156,13 @@ export function PlayerOverlay({
         video.textTracks[i].mode = i === trackIndex ? 'showing' : 'disabled';
       }
     }
+    setActiveDrawer(null);
+    wakeOsd();
+  };
+
+  const handleSelectSleepTimer = (minutes: SleepTimerMinutes) => {
+    onSetSleepTimer?.(minutes);
+    flashSeekBadge(minutes === 0 ? 'Sleep Timer · Off' : `Sleep Timer · ${minutes} min`);
     setActiveDrawer(null);
     wakeOsd();
   };
@@ -1351,6 +1432,26 @@ export function PlayerOverlay({
         return;
       }
 
+      const movePlayerButtonFocus = (delta: -1 | 1) => {
+        const scope =
+          activeDrawer !== null
+            ? document.querySelector<HTMLElement>('[data-player-drawer="true"]')
+            : document.querySelector<HTMLElement>('[data-player-controls="true"]');
+        if (!scope) return;
+        const buttons = Array.from(scope.querySelectorAll<HTMLElement>('button:not([disabled])')).filter(
+          (el) => {
+            const r = el.getBoundingClientRect();
+            return r.width > 0 && r.height > 0;
+          }
+        );
+        if (buttons.length === 0) return;
+        const active = document.activeElement as HTMLElement | null;
+        const idx = active ? buttons.indexOf(active) : -1;
+        const nextIdx =
+          idx === -1 ? 0 : (idx + delta + buttons.length) % buttons.length;
+        buttons[nextIdx].focus();
+      };
+
       if (action === 'PLAY_PAUSE') {
         togglePlayPause();
       } else if (action === 'PLAY') {
@@ -1361,10 +1462,18 @@ export function PlayerOverlay({
         seekBy(-10);
       } else if (action === 'FAST_FORWARD') {
         seekBy(10);
-      } else if (action === 'LEFT' && activeDrawer === null) {
-        seekBy(-10);
-      } else if (action === 'RIGHT' && activeDrawer === null) {
-        seekBy(10);
+      } else if (action === 'LEFT') {
+        if (activeDrawer !== null || session.isLive) {
+          movePlayerButtonFocus(-1);
+        } else {
+          seekBy(-10);
+        }
+      } else if (action === 'RIGHT') {
+        if (activeDrawer !== null || session.isLive) {
+          movePlayerButtonFocus(1);
+        } else {
+          seekBy(10);
+        }
       } else if (action === 'MUTE') {
         setMuted((m) => {
           if (videoRef.current) videoRef.current.muted = !m;
@@ -1408,6 +1517,9 @@ export function PlayerOverlay({
       } else if (e.key === 'f') {
         e.preventDefault();
         void handleToggleFullscreenRotate();
+      } else if (e.key === 't') {
+        e.preventDefault();
+        setActiveDrawer((d) => (d === 'sleep' ? null : 'sleep'));
       }
     };
 
@@ -1488,16 +1600,28 @@ export function PlayerOverlay({
     <>
       {/* Contextual Track & External Player Drawer */}
       {activeDrawer && !screenLocked && (
-        <div className="self-end rounded-2xl border border-outline bg-surface-container/95 p-4 shadow-2xl backdrop-blur-xl">
+        <div
+          data-player-drawer="true"
+          className="self-end rounded-2xl border border-outline bg-surface-container/95 p-4 shadow-2xl backdrop-blur-xl"
+        >
           <div className="mb-3 font-label text-sm font-semibold text-on-surface-variant uppercase">
             {activeDrawer === 'quality'
               ? `Video Quality · ${displayProfile.deviceClass} (${displayProfile.resolutionLabel}) · ${networkProfile.mbps.toFixed(1)} Mbps`
               : activeDrawer === 'audio'
                 ? 'Audio Track'
-                : activeDrawer === 'external'
-                  ? 'Open in External Player (Android ACTION_VIEW)'
-                  : 'Subtitles & Captions'}
+                : activeDrawer === 'sleep'
+                  ? 'Sleep Timer · Auto-Stop Streaming'
+                  : activeDrawer === 'external'
+                    ? 'Open in External Player (Android ACTION_VIEW)'
+                    : 'Subtitles & Captions'}
           </div>
+          {activeDrawer === 'sleep' && (
+            <div className="mb-3 font-body text-xs text-primary tabular-nums">
+              {sleepTimerRemainingSec !== null && sleepTimerRemainingSec > 0
+                ? `Streaming will stop automatically in ${formatSleepCountdown(sleepTimerRemainingSec)}`
+                : 'Select a duration to automatically shut down playback'}
+            </div>
+          )}
           {activeDrawer === 'quality' && (
             <div className="mb-3 font-body text-xs text-primary">
               Smart Auto cap: {adaptiveDecision.targetLabel} ({networkProfile.tierLabel}
@@ -1561,6 +1685,29 @@ export function PlayerOverlay({
                   No embedded captions reported by this live stream.
                 </span>
               ))}
+
+            {activeDrawer === 'sleep' &&
+              SLEEP_TIMER_PRESETS.map((minutes) => {
+                const isSelected =
+                  minutes === 0
+                    ? sleepTimerRemainingSec === null && settings.sleepTimerMinutes === 0
+                    : settings.sleepTimerMinutes === minutes && sleepTimerRemainingSec !== null;
+                return (
+                  <button
+                    key={minutes}
+                    type="button"
+                    aria-pressed={isSelected}
+                    onClick={() => handleSelectSleepTimer(minutes)}
+                    className={`min-h-[44px] cursor-pointer rounded-full px-4 py-2 font-label text-sm font-semibold focus:outline-none focus-visible:ring-2 focus-visible:ring-primary ${
+                      isSelected
+                        ? 'bg-primary text-on-primary'
+                        : 'border border-outline bg-surface-container-low text-on-surface hover:border-primary'
+                    }`}
+                  >
+                    {minutes === 0 ? 'Off' : `${minutes} min`}
+                  </button>
+                );
+              })}
 
             {activeDrawer === 'external' && (
               <>
@@ -1638,7 +1785,10 @@ export function PlayerOverlay({
       </div>
 
       {/* Transport & Track Controls */}
-      <div className="flex flex-wrap items-center justify-between gap-3">
+      <div
+        data-player-controls="true"
+        className="flex flex-wrap items-center justify-between gap-3"
+      >
         <div className="flex flex-wrap items-center gap-2">
           {!session.isLive && (
             <button
@@ -1753,6 +1903,28 @@ export function PlayerOverlay({
               {aspectMode === 'auto'
                 ? `Auto (${ASPECT_LABELS[adaptiveDecision.resolvedAspectMode]})`
                 : ASPECT_LABELS[aspectMode]}
+            </span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setActiveDrawer((d) => (d === 'sleep' ? null : 'sleep'))}
+            aria-label={
+              sleepTimerRemainingSec !== null && sleepTimerRemainingSec > 0
+                ? `Sleep timer active, ${formatSleepCountdown(sleepTimerRemainingSec, true)} remaining`
+                : 'Sleep timer off'
+            }
+            className={`inline-flex h-12 cursor-pointer items-center gap-1.5 rounded-full border px-3.5 font-label text-xs font-semibold tabular-nums transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-primary sm:px-4 sm:text-sm ${
+              (sleepTimerRemainingSec !== null && sleepTimerRemainingSec > 0) || activeDrawer === 'sleep'
+                ? 'border-primary bg-primary/15 text-primary'
+                : 'border-outline bg-surface-container/90 text-on-surface hover:border-primary'
+            }`}
+          >
+            <Moon className="h-4 w-4" aria-hidden="true" />
+            <span>
+              {sleepTimerRemainingSec !== null && sleepTimerRemainingSec > 0
+                ? formatSleepCountdown(sleepTimerRemainingSec, true)
+                : 'Sleep'}
             </span>
           </button>
 
@@ -1909,6 +2081,12 @@ export function PlayerOverlay({
             </button>
 
             <div className="flex items-center gap-2">
+              {sleepTimerRemainingSec !== null && sleepTimerRemainingSec > 0 && (
+                <span className="inline-flex items-center gap-1.5 rounded-full border border-primary/50 bg-primary/15 px-3 py-1 font-label text-xs font-semibold text-primary tabular-nums">
+                  <Moon className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>{formatSleepCountdown(sleepTimerRemainingSec, true)}</span>
+                </span>
+              )}
               <span className="rounded-full border border-primary/40 bg-primary/15 px-3 py-1 font-label text-xs font-semibold text-primary">
                 Tabletop Mode
               </span>
@@ -1917,6 +2095,36 @@ export function PlayerOverlay({
               </span>
             </div>
           </div>
+
+          {sleepTimerRemainingSec !== null &&
+            sleepTimerRemainingSec > 0 &&
+            sleepTimerRemainingSec <= 60 && (
+              <div
+                role="alert"
+                className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-primary bg-primary/15 px-4 py-2.5"
+              >
+                <div className="flex items-center gap-2 font-label text-xs font-bold text-primary tabular-nums sm:text-sm">
+                  <Moon className="h-4 w-4" aria-hidden="true" />
+                  <span>Sleep timer stopping stream in {sleepTimerRemainingSec}s</span>
+                </div>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => onExtendSleepTimer?.(30)}
+                    className="min-h-[40px] cursor-pointer rounded-full bg-primary px-4 py-1.5 font-label text-xs font-semibold text-on-primary focus:outline-none focus-visible:ring-2 focus-visible:ring-primary"
+                  >
+                    +30 min
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleSelectSleepTimer(0)}
+                    className="min-h-[40px] cursor-pointer rounded-full border border-outline bg-surface-container px-4 py-1.5 font-label text-xs font-semibold text-on-surface focus:outline-none focus-visible:ring-2 focus-visible:ring-primary"
+                  >
+                    Turn Off
+                  </button>
+                </div>
+              </div>
+            )}
 
           <div className="flex flex-col gap-3">{controlsPanelContent}</div>
 
@@ -2174,6 +2382,49 @@ export function PlayerOverlay({
         </aside>
       )}
 
+      {/* Sleep Timer Final 60-Second Shutdown Warning */}
+      {sleepTimerRemainingSec !== null &&
+        sleepTimerRemainingSec > 0 &&
+        sleepTimerRemainingSec <= 60 &&
+        !streamError &&
+        !screenLocked && (
+          <aside
+            role="alert"
+            aria-label="Sleep Timer Countdown"
+            className="fixed right-5 bottom-44 z-30 flex w-[320px] flex-col gap-3 rounded-2xl border-2 border-primary bg-surface-container/95 p-4 shadow-2xl backdrop-blur-xl sm:right-8 sm:w-[360px] sm:p-5 lg:right-20 lg:bottom-52"
+          >
+            <div className="flex items-center justify-between gap-2">
+              <span className="inline-flex items-center gap-2 font-label text-xs font-bold tracking-wider text-primary uppercase">
+                <Moon className="h-4 w-4" aria-hidden="true" />
+                <span>Sleep Timer</span>
+              </span>
+              <span className="font-label text-sm font-bold text-on-surface tabular-nums">
+                {sleepTimerRemainingSec}s
+              </span>
+            </div>
+            <p className="font-body text-sm text-on-surface-variant">
+              Streaming will shut down automatically in{' '}
+              <strong className="text-on-surface tabular-nums">{sleepTimerRemainingSec}s</strong>.
+            </p>
+            <div className="flex items-center gap-2.5">
+              <button
+                type="button"
+                onClick={() => onExtendSleepTimer?.(30)}
+                className="min-h-[44px] flex-1 cursor-pointer rounded-full bg-primary px-4 py-2 font-label text-sm font-semibold text-on-primary focus:outline-none focus-visible:ring-2 focus-visible:ring-primary"
+              >
+                +30 min
+              </button>
+              <button
+                type="button"
+                onClick={() => handleSelectSleepTimer(0)}
+                className="min-h-[44px] cursor-pointer rounded-full border border-outline bg-surface-container-high px-4 py-2 font-label text-sm font-semibold text-on-surface-variant hover:text-on-surface focus:outline-none focus-visible:ring-2 focus-visible:ring-primary"
+              >
+                Turn Off
+              </button>
+            </div>
+          </aside>
+        )}
+
       {/* Top OSD Bar with Safe Edge Insets */}
       <div
         style={{
@@ -2195,6 +2446,16 @@ export function PlayerOverlay({
         </button>
 
         <div className="flex flex-wrap items-center justify-end gap-2 sm:gap-3">
+          {sleepTimerRemainingSec !== null && sleepTimerRemainingSec > 0 && (
+            <button
+              type="button"
+              onClick={() => setActiveDrawer((d) => (d === 'sleep' ? null : 'sleep'))}
+              className="inline-flex min-h-[36px] cursor-pointer items-center gap-1.5 rounded-full border border-primary/60 bg-primary/15 px-3 py-1 font-label text-xs font-semibold text-primary tabular-nums hover:bg-primary/25 focus:outline-none focus-visible:ring-2 focus-visible:ring-primary sm:text-sm"
+            >
+              <Moon className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>{formatSleepCountdown(sleepTimerRemainingSec, true)}</span>
+            </button>
+          )}
           {session.isLive && (
             <span className="inline-flex items-center gap-2 rounded-full border border-outline bg-surface-container/90 px-3.5 py-1.5 font-label text-xs font-semibold text-on-surface sm:text-sm">
               <span className="h-2.5 w-2.5 rounded-full bg-live" aria-hidden="true" />

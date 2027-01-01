@@ -43,6 +43,7 @@ export interface SourceRegistryConfig {
   customSources: CustomPlaylistSource[];
   deadStreamUrls: Record<string, number>;
   showFlaggedDead: boolean;
+  nativeProxyMigrated?: boolean;
 }
 
 const REGISTRY_CONFIG_KEY = 'breezy_tv_source_registry_v1';
@@ -102,6 +103,9 @@ export function loadRegistryConfig(): SourceRegistryConfig {
       ? Array.from(new Set(parsed.enabledDefaultSourceIds.filter((id) => validSourceIds.has(id))))
       : defaults.enabledDefaultSourceIds;
 
+    const isNativeProxyNow = hasNativeProxyBridge();
+    const shouldClearStaleDead = isNativeProxyNow && !parsed.nativeProxyMigrated;
+
     return {
       enabledDefaultSourceIds:
         migratedSourceIds.length > 0 || (Array.isArray(parsed.customSources) && parsed.customSources.length > 0)
@@ -110,10 +114,11 @@ export function loadRegistryConfig(): SourceRegistryConfig {
       enabledEpgFeedIds: migratedEpgIds.length > 0 ? migratedEpgIds : defaults.enabledEpgFeedIds,
       customSources: Array.isArray(parsed.customSources) ? parsed.customSources : [],
       deadStreamUrls:
-        parsed.deadStreamUrls && typeof parsed.deadStreamUrls === 'object'
+        !shouldClearStaleDead && parsed.deadStreamUrls && typeof parsed.deadStreamUrls === 'object'
           ? parsed.deadStreamUrls
           : {},
       showFlaggedDead: Boolean(parsed.showFlaggedDead),
+      nativeProxyMigrated: Boolean(parsed.nativeProxyMigrated) || isNativeProxyNow,
     };
   } catch {
     return getDefaultRegistryConfig();
@@ -311,9 +316,51 @@ function isLocalLanUrl(url: string): boolean {
   }
 }
 
+function hasNativeProxyBridge(): boolean {
+  if (typeof window === 'undefined') return false;
+  const bridge = window.BreezyFireRemote as
+    | (typeof window.BreezyFireRemote & { hasNativeProxy?: () => boolean })
+    | undefined;
+  try {
+    return Boolean(bridge?.hasNativeProxy?.());
+  } catch {
+    return false;
+  }
+}
+
+function buildNativeProxyRawUrl(url: string): string {
+  return `/__native_proxy?mode=raw&url=${encodeURIComponent(url)}`;
+}
+
 async function fetchPlaylistText(
   params: { sourceId?: string; url?: string; bypassCache?: boolean }
 ): Promise<string> {
+  const fallbackUrl =
+    params.url || DEFAULT_SOURCES_REGISTRY.find((s) => s.id === params.sourceId)?.url;
+
+  // On standalone Firestick / Android APK, bypass Express /api and use built-in same-origin native proxy
+  // so m3u.codes, iptv-org, Xtream Codes, and local HDHomeRun never hit WebView CORS or mixed-content blocks.
+  if (hasNativeProxyBridge()) {
+    if (!fallbackUrl || !isSafeHttpUrl(fallbackUrl)) {
+      throw new Error('Unable to resolve verified playlist URL.');
+    }
+    try {
+      const proxied = await fetch(buildNativeProxyRawUrl(fallbackUrl), {
+        cache: params.bypassCache ? 'no-store' : 'default',
+      });
+      if (proxied.ok) {
+        return proxied.text();
+      }
+    } catch {
+      // Fall back to direct fetch below
+    }
+    const direct = await fetch(fallbackUrl, { cache: params.bypassCache ? 'no-store' : 'default' });
+    if (!direct.ok) {
+      throw new Error(`Playlist host returned HTTP ${direct.status}.`);
+    }
+    return direct.text();
+  }
+
   if (params.url && isLocalLanUrl(params.url)) {
     const directRes = await fetch(params.url, { mode: 'cors' });
     if (!directRes.ok) {
@@ -337,9 +384,6 @@ async function fetchPlaylistText(
   } catch {
     // Fall through to direct fetch on standalone Android / Firestick APK
   }
-
-  const fallbackUrl =
-    params.url || DEFAULT_SOURCES_REGISTRY.find((s) => s.id === params.sourceId)?.url;
 
   if (!fallbackUrl || !isSafeHttpUrl(fallbackUrl)) {
     throw new Error('Unable to resolve verified playlist URL.');
@@ -381,87 +425,106 @@ export async function syncAllActivePlaylists(
     options.onEntriesUpdate(snapshot);
   };
 
-  const tasks = [
-    ...activeDefaults.map(async (src) => {
-      const loading: SourceLoadStatus = { sourceId: src.id, state: 'loading', channelCount: 0 };
-      statuses[src.id] = loading;
-      options.onSourceStatus?.(loading);
+  const FAST_WAVE_IDS = new Set([
+    'm3u-codes-world',
+    'plutotv-ca',
+    'plex-ca',
+    'samsung-tv-plus',
+  ]);
 
-      try {
-        const text = await fetchPlaylistText({
-          sourceId: src.id,
-          bypassCache: options.bypassCache,
-        });
-        const parsed = await parseM3uAsync(text, {
-          sourceId: src.id,
-          sourceName: src.name,
-          defaultCategory: src.defaultCategory,
-          maxEntries: src.providerGroup === 'FAST Channels' ? 450 : 320,
-        });
-        entriesBySource.set(src.id, parsed);
-        emitProgress();
+  const loadDefaultSource = async (src: (typeof activeDefaults)[number], emitImmediately: boolean) => {
+    const loading: SourceLoadStatus = { sourceId: src.id, state: 'loading', channelCount: 0 };
+    statuses[src.id] = loading;
+    options.onSourceStatus?.(loading);
 
-        const ready: SourceLoadStatus = {
-          sourceId: src.id,
-          state: 'ready',
-          channelCount: parsed.length,
-          updatedAt: Date.now(),
-        };
-        statuses[src.id] = ready;
-        options.onSourceStatus?.(ready);
-      } catch (err) {
-        const failed: SourceLoadStatus = {
-          sourceId: src.id,
-          state: 'error',
-          channelCount: 0,
-          error: err instanceof Error ? err.message : 'Unable to reach source',
-          updatedAt: Date.now(),
-        };
-        statuses[src.id] = failed;
-        options.onSourceStatus?.(failed);
-      }
-    }),
-    ...activeCustoms.map(async (src) => {
-      const loading: SourceLoadStatus = { sourceId: src.id, state: 'loading', channelCount: 0 };
-      statuses[src.id] = loading;
-      options.onSourceStatus?.(loading);
+    try {
+      const text = await fetchPlaylistText({
+        sourceId: src.id,
+        bypassCache: options.bypassCache,
+      });
+      const parsed = await parseM3uAsync(text, {
+        sourceId: src.id,
+        sourceName: src.name,
+        defaultCategory: src.defaultCategory,
+        maxEntries: src.providerGroup === 'FAST Channels' ? 450 : 320,
+      });
+      entriesBySource.set(src.id, parsed);
+      if (emitImmediately) emitProgress();
 
-      try {
-        const text = await fetchPlaylistText({
-          url: src.url,
-          bypassCache: options.bypassCache,
-        });
-        const parsed = await parseM3uAsync(text, {
-          sourceId: src.id,
-          sourceName: src.name,
-          maxEntries: 600,
-        });
-        entriesBySource.set(src.id, parsed);
-        emitProgress();
+      const ready: SourceLoadStatus = {
+        sourceId: src.id,
+        state: 'ready',
+        channelCount: parsed.length,
+        updatedAt: Date.now(),
+      };
+      statuses[src.id] = ready;
+      options.onSourceStatus?.(ready);
+    } catch (err) {
+      const failed: SourceLoadStatus = {
+        sourceId: src.id,
+        state: 'error',
+        channelCount: 0,
+        error: err instanceof Error ? err.message : 'Unable to reach source',
+        updatedAt: Date.now(),
+      };
+      statuses[src.id] = failed;
+      options.onSourceStatus?.(failed);
+    }
+  };
 
-        const ready: SourceLoadStatus = {
-          sourceId: src.id,
-          state: 'ready',
-          channelCount: parsed.length,
-          updatedAt: Date.now(),
-        };
-        statuses[src.id] = ready;
-        options.onSourceStatus?.(ready);
-      } catch (err) {
-        const failed: SourceLoadStatus = {
-          sourceId: src.id,
-          state: 'error',
-          channelCount: 0,
-          error: err instanceof Error ? err.message : 'Unable to load custom source',
-          updatedAt: Date.now(),
-        };
-        statuses[src.id] = failed;
-        options.onSourceStatus?.(failed);
-      }
-    }),
-  ];
+  const loadCustomSource = async (src: (typeof activeCustoms)[number]) => {
+    const loading: SourceLoadStatus = { sourceId: src.id, state: 'loading', channelCount: 0 };
+    statuses[src.id] = loading;
+    options.onSourceStatus?.(loading);
 
-  await Promise.allSettled(tasks);
+    try {
+      const text = await fetchPlaylistText({
+        url: src.url,
+        bypassCache: options.bypassCache,
+      });
+      const parsed = await parseM3uAsync(text, {
+        sourceId: src.id,
+        sourceName: src.name,
+        maxEntries: 600,
+      });
+      entriesBySource.set(src.id, parsed);
+      emitProgress();
+
+      const ready: SourceLoadStatus = {
+        sourceId: src.id,
+        state: 'ready',
+        channelCount: parsed.length,
+        updatedAt: Date.now(),
+      };
+      statuses[src.id] = ready;
+      options.onSourceStatus?.(ready);
+    } catch (err) {
+      const failed: SourceLoadStatus = {
+        sourceId: src.id,
+        state: 'error',
+        channelCount: 0,
+        error: err instanceof Error ? err.message : 'Unable to load custom source',
+        updatedAt: Date.now(),
+      };
+      statuses[src.id] = failed;
+      options.onSourceStatus?.(failed);
+    }
+  };
+
+  // Wave 1: Fast-booting FAST & custom playlists first so channels appear immediately
+  const fastDefaults = activeDefaults.filter((s) => FAST_WAVE_IDS.has(s.id));
+  const secondaryDefaults = activeDefaults.filter((s) => !FAST_WAVE_IDS.has(s.id));
+
+  await Promise.allSettled([
+    ...fastDefaults.map((src) => loadDefaultSource(src, true)),
+    ...activeCustoms.map((src) => loadCustomSource(src)),
+  ]);
+
+  // Wave 2: Larger category packs batch-hydrate without interrupting D-pad smoothness
+  if (secondaryDefaults.length > 0) {
+    await Promise.allSettled(secondaryDefaults.map((src) => loadDefaultSource(src, false)));
+    emitProgress();
+  }
 
   const allEntries: ParsedM3uEntry[] = [];
   for (const list of entriesBySource.values()) {
@@ -471,18 +534,66 @@ export async function syncAllActivePlaylists(
   return { entries: allEntries, statuses };
 }
 
+async function fetchFeedBufferViaNativeProxy(
+  url: string,
+  timeoutMs = 15_000
+): Promise<ArrayBuffer> {
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetch(buildNativeProxyRawUrl(url), { signal: controller.signal });
+    if (!res.ok) {
+      throw new Error(`HTTP ${res.status}`);
+    }
+    return await res.arrayBuffer();
+  } finally {
+    window.clearTimeout(timer);
+  }
+}
+
 async function syncXmltvEpgInWorker(
   channelIds: string[],
-  enabledFeedIds: string[]
+  enabledFeedIds: string[],
+  useNativeProxy: boolean
 ): Promise<{ map: Record<string, EpgProgrammeItem[]>; feedResults: EpgFeedStatus[] }> {
-  const feeds = DEFAULT_EPG_FEEDS.filter((f) => enabledFeedIds.includes(f.id)).map((f) => ({
-    id: f.id,
-    url: f.url,
-    backupUrl: f.backupUrl,
-  }));
-  if (feeds.length === 0 || typeof Worker === 'undefined') {
+  const selectedFeeds = DEFAULT_EPG_FEEDS.filter((f) => enabledFeedIds.includes(f.id));
+  if (selectedFeeds.length === 0 || typeof Worker === 'undefined') {
     return { map: {}, feedResults: [] };
   }
+
+  // On Firestick / Android APK, pre-fetch compressed .xml.gz buffers via same-origin /__native_proxy
+  // on the main thread (guaranteed to hit WebViewClient.shouldInterceptRequest on Fire OS 6/7/8),
+  // then transfer the ArrayBuffers zero-copy into the Web Worker for off-thread gzip decompression.
+  const transferables: Transferable[] = [];
+  const feeds = await Promise.all(
+    selectedFeeds.map(async (f) => {
+      if (!useNativeProxy) {
+        return { id: f.id, url: f.url, backupUrl: f.backupUrl };
+      }
+      try {
+        const buffer = await fetchFeedBufferViaNativeProxy(f.url);
+        transferables.push(buffer);
+        return { id: f.id, url: f.url, backupUrl: f.backupUrl, preloadedBuffer: buffer, usedBackup: false };
+      } catch {
+        if (f.backupUrl) {
+          try {
+            const buffer = await fetchFeedBufferViaNativeProxy(f.backupUrl);
+            transferables.push(buffer);
+            return {
+              id: f.id,
+              url: f.backupUrl,
+              backupUrl: undefined,
+              preloadedBuffer: buffer,
+              usedBackup: true,
+            };
+          } catch {
+            // Let worker report error cleanly
+          }
+        }
+        return { id: f.id, url: f.url, backupUrl: f.backupUrl };
+      }
+    })
+  );
 
   return new Promise((resolve) => {
     try {
@@ -493,7 +604,7 @@ async function syncXmltvEpgInWorker(
       const timer = window.setTimeout(() => {
         worker.terminate();
         resolve({ map: {}, feedResults: [] });
-      }, 25_000);
+      }, 28_000);
 
       worker.onmessage = (
         e: MessageEvent<{
@@ -513,7 +624,7 @@ async function syncXmltvEpgInWorker(
         worker.terminate();
         resolve({ map: {}, feedResults: [] });
       };
-      worker.postMessage({ feeds, channelIds, nowMs: Date.now() });
+      worker.postMessage({ feeds, channelIds, nowMs: Date.now() }, transferables);
     } catch {
       resolve({ map: {}, feedResults: [] });
     }
@@ -539,27 +650,31 @@ export async function syncXmltvEpgForChannels(
     return { map: {}, feedResults: [] };
   }
 
-  try {
-    const res = await fetch('/api/epg/fetch', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ feedIds: enabledFeedIds, channelIds }),
-    });
-    const ct = res.headers.get('content-type') ?? '';
-    if (res.ok && ct.includes('application/json')) {
-      const data = (await res.json()) as {
-        programmes?: Record<string, EpgProgrammeItem[]>;
-        feedResults?: EpgFeedStatus[];
-      };
-      const map = data.programmes ?? {};
-      await saveCachedEpgMap(map);
-      return { map, feedResults: data.feedResults ?? [] };
+  const nativeProxy = hasNativeProxyBridge();
+
+  if (!nativeProxy) {
+    try {
+      const res = await fetch('/api/epg/fetch', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ feedIds: enabledFeedIds, channelIds }),
+      });
+      const ct = res.headers.get('content-type') ?? '';
+      if (res.ok && ct.includes('application/json')) {
+        const data = (await res.json()) as {
+          programmes?: Record<string, EpgProgrammeItem[]>;
+          feedResults?: EpgFeedStatus[];
+        };
+        const map = data.programmes ?? {};
+        await saveCachedEpgMap(map);
+        return { map, feedResults: data.feedResults ?? [] };
+      }
+    } catch {
+      // Fall through to off-thread Web Worker gzip stream
     }
-  } catch {
-    // Standalone Firestick / mobile APK has no Express backend — run off-thread Web Worker gzip stream
   }
 
-  const workerResult = await syncXmltvEpgInWorker(channelIds, enabledFeedIds);
+  const workerResult = await syncXmltvEpgInWorker(channelIds, enabledFeedIds, nativeProxy);
   if (Object.keys(workerResult.map).length > 0) {
     await saveCachedEpgMap(workerResult.map);
   }

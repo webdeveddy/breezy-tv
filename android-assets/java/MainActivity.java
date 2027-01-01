@@ -30,6 +30,8 @@ import android.view.KeyEvent;
 import android.view.View;
 import android.view.Window;
 import android.webkit.JavascriptInterface;
+import android.webkit.WebResourceRequest;
+import android.webkit.WebResourceResponse;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import androidx.core.graphics.Insets;
@@ -37,9 +39,26 @@ import androidx.core.view.ViewCompat;
 import androidx.core.view.WindowCompat;
 import androidx.core.view.WindowInsetsCompat;
 import androidx.core.view.WindowInsetsControllerCompat;
+import com.getcapacitor.Bridge;
 import com.getcapacitor.BridgeActivity;
+import com.getcapacitor.BridgeWebViewClient;
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.FilterInputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.PushbackInputStream;
+import java.net.HttpURLConnection;
+import java.net.URL;
+import java.net.URLEncoder;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import org.json.JSONObject;
 
 /**
@@ -54,12 +73,20 @@ public class MainActivity extends BridgeActivity {
     private static final int VOICE_SEARCH_REQUEST_CODE = 4201;
     private static final String ACTION_PIP_TOGGLE = "tv.breezy.app.PIP_TOGGLE";
     private static final String ACTION_PIP_CLOSE = "tv.breezy.app.PIP_CLOSE";
+    private static final String NATIVE_PROXY_PATH = "/__native_proxy";
+    private static final String PROXY_USER_AGENT =
+        "Mozilla/5.0 (Linux; Android 11; AFTMM) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36";
+    private static final Pattern HLS_URI_ATTR_PATTERN = Pattern.compile(
+        "URI=\"([^\"]+)\"",
+        Pattern.CASE_INSENSITIVE
+    );
 
     private String pendingVoiceQuery = null;
     private boolean pendingVoiceAutoPlay = false;
     private volatile boolean isPlaybackActive = false;
     private boolean receiversRegistered = false;
     private boolean tvWebViewConfigured = false;
+    private boolean mediaWebViewConfigured = false;
 
     private AudioManager audioManager;
     private AudioFocusRequest audioFocusRequest;
@@ -91,6 +118,9 @@ public class MainActivity extends BridgeActivity {
     @Override
     public void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        // Enable generous HTTP keep-alive pooling for fast HLS segment reuse on Firestick
+        System.setProperty("http.keepAlive", "true");
+        System.setProperty("http.maxConnections", "16");
         audioManager = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
         if (isTvDevice()) {
             setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE);
@@ -322,6 +352,26 @@ public class MainActivity extends BridgeActivity {
         }
     }
 
+    private void configureUniversalMediaWebView(WebView webView) {
+        if (mediaWebViewConfigured || webView == null) return;
+        // Force GPU hardware layer compositing for silky 60fps Firestick scrolling & video rendering
+        webView.setLayerType(View.LAYER_TYPE_HARDWARE, null);
+        WebSettings ws = webView.getSettings();
+        if (ws != null) {
+            // Allow live TV/HLS streams to start immediately after async manifest load on Firestick remote click
+            ws.setMediaPlaybackRequiresUserGesture(false);
+            // Allow http:// IPTV & local HDHomeRun feeds when Capacitor serves the UI on https://localhost
+            ws.setMixedContentMode(WebSettings.MIXED_CONTENT_ALWAYS_ALLOW);
+            ws.setCacheMode(WebSettings.LOAD_DEFAULT);
+            ws.setDomStorageEnabled(true);
+            ws.setDatabaseEnabled(true);
+        }
+        if (this.bridge != null) {
+            this.bridge.setWebViewClient(new BreezyNativeProxyWebViewClient(this.bridge));
+        }
+        mediaWebViewConfigured = true;
+    }
+
     private void configureTvWebViewSettings(WebView webView) {
         if (tvWebViewConfigured || webView == null || !isTvDevice()) return;
         WebSettings ws = webView.getSettings();
@@ -341,8 +391,387 @@ public class MainActivity extends BridgeActivity {
         if (this.bridge == null) return;
         WebView webView = this.bridge.getWebView();
         if (webView == null) return;
+        configureUniversalMediaWebView(webView);
         configureTvWebViewSettings(webView);
         webView.addJavascriptInterface(new FireRemoteJsBridge(), "BreezyFireRemote");
+    }
+
+    private static Map<String, String> buildCorsHeaders() {
+        Map<String, String> headers = new HashMap<>();
+        headers.put("Access-Control-Allow-Origin", "*");
+        headers.put("Access-Control-Allow-Methods", "GET, HEAD, OPTIONS");
+        headers.put("Access-Control-Allow-Headers", "Range, Content-Type");
+        headers.put("Access-Control-Expose-Headers", "Content-Length, Content-Range, Content-Type");
+        headers.put("Cache-Control", "no-store");
+        return headers;
+    }
+
+    private static WebResourceResponse buildProxyErrorResponse(int statusCode, String message) {
+        Map<String, String> headers = buildCorsHeaders();
+        byte[] body = (message != null ? message : "Stream proxy error").getBytes(StandardCharsets.UTF_8);
+        return new WebResourceResponse(
+            "text/plain",
+            "UTF-8",
+            statusCode,
+            statusCode == 404 ? "Not Found" : "Bad Gateway",
+            headers,
+            new ByteArrayInputStream(body)
+        );
+    }
+
+    private static String wrapProxyRef(String rawRef, String baseUrl) {
+        if (rawRef == null) return "";
+        String trimmed = rawRef.trim();
+        if (trimmed.isEmpty()) return rawRef;
+        try {
+            String resolved = new URL(new URL(baseUrl), trimmed).toString();
+            String lower = resolved.toLowerCase(Locale.ROOT);
+            if (!lower.startsWith("http://") && !lower.startsWith("https://")) {
+                return rawRef;
+            }
+            return NATIVE_PROXY_PATH + "?mode=hls&url=" + URLEncoder.encode(resolved, "UTF-8").replace("+", "%20");
+        } catch (Exception ignored) {
+            return rawRef;
+        }
+    }
+
+    private static String rewriteHlsManifestForNativeProxy(String manifestText, String baseUrl) {
+        String[] lines = manifestText.split("\\r?\\n");
+        StringBuilder out = new StringBuilder(manifestText.length() + 512);
+        for (int i = 0; i < lines.length; i++) {
+            String line = lines[i];
+            String trimmed = line.trim();
+            if (trimmed.isEmpty()) {
+                out.append(line);
+            } else if (trimmed.startsWith("#")) {
+                Matcher matcher = HLS_URI_ATTR_PATTERN.matcher(line);
+                if (matcher.find()) {
+                    matcher.reset();
+                    StringBuffer sb = new StringBuffer();
+                    while (matcher.find()) {
+                        String wrapped = wrapProxyRef(matcher.group(1), baseUrl);
+                        matcher.appendReplacement(
+                            sb,
+                            Matcher.quoteReplacement("URI=\"" + wrapped + "\"")
+                        );
+                    }
+                    matcher.appendTail(sb);
+                    out.append(sb.toString());
+                } else {
+                    out.append(line);
+                }
+            } else {
+                out.append(wrapProxyRef(trimmed, baseUrl));
+            }
+            if (i + 1 < lines.length) {
+                out.append('\n');
+            }
+        }
+        return out.toString();
+    }
+
+    private static byte[] readStreamBounded(InputStream in, int maxBytes) throws IOException {
+        ByteArrayOutputStream baos = new ByteArrayOutputStream(16384);
+        byte[] buf = new byte[32768];
+        int total = 0;
+        int n;
+        while ((n = in.read(buf)) != -1) {
+            total += n;
+            if (total > maxBytes) {
+                break;
+            }
+            baos.write(buf, 0, n);
+        }
+        return baos.toByteArray();
+    }
+
+    private static class ClosingConnectionInputStream extends FilterInputStream {
+        private final HttpURLConnection connection;
+        private boolean closed = false;
+
+        ClosingConnectionInputStream(InputStream in, HttpURLConnection connection) {
+            super(in);
+            this.connection = connection;
+        }
+
+        @Override
+        public void close() throws IOException {
+            if (closed) return;
+            closed = true;
+            try {
+                super.close();
+            } finally {
+                try {
+                    connection.disconnect();
+                } catch (Exception ignored) {
+                    // Ignore disconnect errors
+                }
+            }
+        }
+    }
+
+    /**
+     * Same-origin native HTTP & HLS relay for Capacitor WebView (Firestick + Android Mobile/Tablet).
+     * Bypasses upstream CDN CORS restrictions, follows cross-protocol 302 redirects (Pluto, Plex,
+     * Samsung TV Plus, iptv-org, m3u.codes, XMLTV EPG), and rewrites nested HLS playlists transparently.
+     */
+    private class BreezyNativeProxyWebViewClient extends BridgeWebViewClient {
+        BreezyNativeProxyWebViewClient(Bridge bridge) {
+            super(bridge);
+        }
+
+        @Override
+        public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest request) {
+            if (request != null && request.getUrl() != null) {
+                Uri uri = request.getUrl();
+                if (NATIVE_PROXY_PATH.equals(uri.getPath())) {
+                    return handleNativeProxyRequest(request);
+                }
+            }
+            return super.shouldInterceptRequest(view, request);
+        }
+
+        private WebResourceResponse handleNativeProxyRequest(WebResourceRequest request) {
+            String method = request.getMethod() != null
+                ? request.getMethod().toUpperCase(Locale.ROOT)
+                : "GET";
+
+            if ("OPTIONS".equals(method)) {
+                return new WebResourceResponse(
+                    "text/plain",
+                    "UTF-8",
+                    204,
+                    "No Content",
+                    buildCorsHeaders(),
+                    new ByteArrayInputStream(new byte[0])
+                );
+            }
+
+            Uri reqUri = request.getUrl();
+            String targetUrl = reqUri != null ? reqUri.getQueryParameter("url") : null;
+            String mode = reqUri != null ? reqUri.getQueryParameter("mode") : null;
+            boolean rewriteHls = "hls".equalsIgnoreCase(mode);
+
+            if (targetUrl == null || targetUrl.trim().isEmpty()) {
+                return buildProxyErrorResponse(400, "Missing url parameter");
+            }
+            targetUrl = targetUrl.trim();
+            String lowerTarget = targetUrl.toLowerCase(Locale.ROOT);
+            if (!lowerTarget.startsWith("http://") && !lowerTarget.startsWith("https://")) {
+                return buildProxyErrorResponse(400, "Unsupported URL scheme");
+            }
+
+            Map<String, String> reqHeaders = request.getRequestHeaders();
+            String rangeHeader = null;
+            if (reqHeaders != null) {
+                for (Map.Entry<String, String> entry : reqHeaders.entrySet()) {
+                    if ("range".equalsIgnoreCase(entry.getKey())) {
+                        rangeHeader = entry.getValue();
+                        break;
+                    }
+                }
+            }
+
+            HttpURLConnection conn = null;
+            String currentUrl = targetUrl;
+            StringBuilder cookieJar = new StringBuilder();
+
+            try {
+                int statusCode = 0;
+                for (int hop = 0; hop < 8; hop++) {
+                    URL parsed = new URL(currentUrl);
+                    conn = (HttpURLConnection) parsed.openConnection();
+                    conn.setInstanceFollowRedirects(false);
+                    conn.setRequestMethod("HEAD".equals(method) ? "HEAD" : "GET");
+                    conn.setConnectTimeout(10000);
+                    conn.setReadTimeout(18000);
+                    conn.setRequestProperty("User-Agent", PROXY_USER_AGENT);
+                    conn.setRequestProperty("Accept", "*/*");
+                    conn.setRequestProperty("Connection", "keep-alive");
+                    if (rangeHeader != null && !rangeHeader.isEmpty()) {
+                        conn.setRequestProperty("Range", rangeHeader);
+                    }
+                    if (cookieJar.length() > 0) {
+                        conn.setRequestProperty("Cookie", cookieJar.toString());
+                    }
+
+                    statusCode = conn.getResponseCode();
+
+                    // Collect cookies across redirect hops if set
+                    Map<String, List<String>> respHeaderFields = conn.getHeaderFields();
+                    if (respHeaderFields != null) {
+                        for (Map.Entry<String, List<String>> entry : respHeaderFields.entrySet()) {
+                            if ("set-cookie".equalsIgnoreCase(entry.getKey()) && entry.getValue() != null) {
+                                for (String rawCookie : entry.getValue()) {
+                                    if (rawCookie == null) continue;
+                                    int semi = rawCookie.indexOf(';');
+                                    String pair = semi > 0 ? rawCookie.substring(0, semi).trim() : rawCookie.trim();
+                                    if (!pair.isEmpty()) {
+                                        if (cookieJar.length() > 0) cookieJar.append("; ");
+                                        cookieJar.append(pair);
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if (
+                        statusCode == HttpURLConnection.HTTP_MOVED_PERM ||
+                        statusCode == HttpURLConnection.HTTP_MOVED_TEMP ||
+                        statusCode == HttpURLConnection.HTTP_SEE_OTHER ||
+                        statusCode == 307 ||
+                        statusCode == 308
+                    ) {
+                        String location = conn.getHeaderField("Location");
+                        conn.disconnect();
+                        conn = null;
+                        if (location == null || location.trim().isEmpty()) {
+                            return buildProxyErrorResponse(502, "Redirect missing Location header");
+                        }
+                        currentUrl = new URL(parsed, location.trim()).toString();
+                        String lowerNext = currentUrl.toLowerCase(Locale.ROOT);
+                        if (!lowerNext.startsWith("http://") && !lowerNext.startsWith("https://")) {
+                            return buildProxyErrorResponse(502, "Unsupported redirect scheme");
+                        }
+                        continue;
+                    }
+                    break;
+                }
+
+                if (conn == null) {
+                    return buildProxyErrorResponse(502, "Too many redirects");
+                }
+
+                if (statusCode < 100 || statusCode >= 600) {
+                    statusCode = 502;
+                }
+
+                String reason = conn.getResponseMessage();
+                if (reason == null || reason.trim().isEmpty()) {
+                    reason = statusCode >= 200 && statusCode < 300 ? "OK" : "Error";
+                }
+
+                String rawContentType = conn.getContentType();
+                String cleanMime = "application/octet-stream";
+                if (rawContentType != null && !rawContentType.trim().isEmpty()) {
+                    int semi = rawContentType.indexOf(';');
+                    String parsedMime = (semi > 0 ? rawContentType.substring(0, semi) : rawContentType).trim();
+                    if (!parsedMime.isEmpty()) {
+                        cleanMime = parsedMime;
+                    }
+                }
+
+                Map<String, String> headers = buildCorsHeaders();
+                String contentRange = conn.getHeaderField("Content-Range");
+                if (contentRange != null && !contentRange.isEmpty()) {
+                    headers.put("Content-Range", contentRange);
+                }
+                String acceptRanges = conn.getHeaderField("Accept-Ranges");
+                if (acceptRanges != null && !acceptRanges.isEmpty()) {
+                    headers.put("Accept-Ranges", acceptRanges);
+                }
+
+                if (statusCode >= 400) {
+                    InputStream errStream = conn.getErrorStream();
+                    byte[] errBytes = errStream != null
+                        ? readStreamBounded(errStream, 65536)
+                        : ("HTTP " + statusCode).getBytes(StandardCharsets.UTF_8);
+                    conn.disconnect();
+                    return new WebResourceResponse(
+                        "text/plain",
+                        "UTF-8",
+                        statusCode,
+                        reason,
+                        headers,
+                        new ByteArrayInputStream(errBytes)
+                    );
+                }
+
+                InputStream rawIn = conn.getInputStream();
+                if (rawIn == null) {
+                    conn.disconnect();
+                    return new WebResourceResponse(
+                        cleanMime,
+                        null,
+                        statusCode,
+                        reason,
+                        headers,
+                        new ByteArrayInputStream(new byte[0])
+                    );
+                }
+
+                if (rewriteHls) {
+                    PushbackInputStream pb = new PushbackInputStream(rawIn, 32);
+                    byte[] peek = new byte[32];
+                    int peekLen = pb.read(peek);
+                    boolean isExtM3u = false;
+                    if (peekLen > 0) {
+                        pb.unread(peek, 0, peekLen);
+                        String head = new String(peek, 0, peekLen, StandardCharsets.UTF_8)
+                            .replace("\uFEFF", "")
+                            .trim();
+                        isExtM3u = head.startsWith("#EXTM3U");
+                    }
+
+                    if (isExtM3u) {
+                        byte[] allBytes = readStreamBounded(pb, 4 * 1024 * 1024);
+                        try {
+                            pb.close();
+                        } catch (Exception ignored) {
+                            // Ignore
+                        }
+                        conn.disconnect();
+                        String manifestText = new String(allBytes, StandardCharsets.UTF_8);
+                        String rewritten = rewriteHlsManifestForNativeProxy(manifestText, currentUrl);
+                        byte[] outBytes = rewritten.getBytes(StandardCharsets.UTF_8);
+                        headers.put("Content-Length", String.valueOf(outBytes.length));
+                        return new WebResourceResponse(
+                            "application/vnd.apple.mpegurl",
+                            "UTF-8",
+                            200,
+                            "OK",
+                            headers,
+                            new ByteArrayInputStream(outBytes)
+                        );
+                    }
+
+                    String contentLength = conn.getHeaderField("Content-Length");
+                    if (contentLength != null && !contentLength.isEmpty()) {
+                        headers.put("Content-Length", contentLength);
+                    }
+                    return new WebResourceResponse(
+                        cleanMime,
+                        null,
+                        statusCode,
+                        reason,
+                        headers,
+                        new ClosingConnectionInputStream(pb, conn)
+                    );
+                }
+
+                String contentLength = conn.getHeaderField("Content-Length");
+                if (contentLength != null && !contentLength.isEmpty()) {
+                    headers.put("Content-Length", contentLength);
+                }
+                return new WebResourceResponse(
+                    cleanMime,
+                    null,
+                    statusCode,
+                    reason,
+                    headers,
+                    new ClosingConnectionInputStream(rawIn, conn)
+                );
+            } catch (Exception ex) {
+                if (conn != null) {
+                    try {
+                        conn.disconnect();
+                    } catch (Exception ignored) {
+                        // Ignore
+                    }
+                }
+                return buildProxyErrorResponse(502, ex.getMessage());
+            }
+        }
     }
 
     private void handleSearchIntent(Intent intent) {
@@ -543,6 +972,11 @@ public class MainActivity extends BridgeActivity {
         @JavascriptInterface
         public boolean isFireTv() {
             return isTvDevice();
+        }
+
+        @JavascriptInterface
+        public boolean hasNativeProxy() {
+            return true;
         }
 
         @JavascriptInterface

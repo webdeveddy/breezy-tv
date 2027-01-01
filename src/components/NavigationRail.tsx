@@ -1,3 +1,4 @@
+import { memo } from 'react';
 import {
   Clapperboard,
   Heart,
@@ -38,7 +39,7 @@ const PRIMARY_ITEMS: { id: NavRoute; label: string; icon: typeof Home }[] = [
  * Expanded (>=840dp), and Fire TV 10-foot modes.
  * Automatically hidden on Compact (<600dp) phones where MobileBottomNav takes over.
  */
-export function NavigationRail({
+export const NavigationRail = memo(function NavigationRail({
   activeRoute,
   pinned,
   layout,
@@ -186,7 +187,7 @@ export function NavigationRail({
       </div>
     </aside>
   );
-}
+});
 
 interface MobileTopBarProps {
   layout: AdaptiveLayoutState;

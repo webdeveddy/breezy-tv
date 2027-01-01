@@ -1,10 +1,12 @@
-import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Suspense, lazy, startTransition, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   DEFAULT_SETTINGS,
+  SLEEP_TIMER_PRESETS,
   type CellularQualityCap,
   type LiveChannel,
   type NavRoute,
   type SettingsState,
+  type SleepTimerMinutes,
 } from './data/catalog';
 import type { CustomPlaylistSource } from './data/defaultSources';
 import { useAdaptiveLayout } from './hooks/useAdaptiveLayout';
@@ -81,7 +83,7 @@ const PlayerOverlay = lazy(() =>
 
 const FAVORITES_KEY = 'breezy_tv_favorites_v2';
 const SETTINGS_KEY = 'breezy_tv_settings_v1';
-const DPAD_HOLD_THROTTLE_MS = 85;
+const DPAD_HOLD_THROTTLE_MS = 55;
 
 const ROUTE_BACK_LABELS: Record<Exclude<NavRoute, 'detail'>, string> = {
   home: 'Back to Home',
@@ -108,46 +110,58 @@ function loadStoredSettings(): SettingsState {
   try {
     const raw = window.localStorage.getItem(SETTINGS_KEY);
     if (!raw) return DEFAULT_SETTINGS;
-    return { ...DEFAULT_SETTINGS, ...JSON.parse(raw) };
+    const merged = { ...DEFAULT_SETTINGS, ...JSON.parse(raw) } as SettingsState;
+    if (!SLEEP_TIMER_PRESETS.includes(merged.sleepTimerMinutes)) {
+      merged.sleepTimerMinutes = 0;
+    }
+    return merged;
   } catch {
     return DEFAULT_SETTINGS;
   }
 }
 
 function moveSpatialFocus(direction: 'ArrowUp' | 'ArrowDown' | 'ArrowLeft' | 'ArrowRight') {
-  const candidates = Array.from(
-    document.querySelectorAll<HTMLElement>(
-      'button:not([disabled]), input:not([disabled]), a[href]'
-    )
-  ).filter((el) => {
-    const rect = el.getBoundingClientRect();
-    return rect.width > 0 && rect.height > 0 && el.offsetParent !== null;
-  });
+  const nodes = document.querySelectorAll<HTMLElement>(
+    'button:not([disabled]), input:not([disabled]), a[href]'
+  );
 
-  if (candidates.length === 0) return;
+  // Single-pass DOMRect cache eliminates layout thrashing during rapid Firestick D-pad navigation
+  const items: { el: HTMLElement; rect: DOMRect; inRail: boolean }[] = [];
+  for (let i = 0; i < nodes.length; i++) {
+    const el = nodes[i];
+    const rect = el.getBoundingClientRect();
+    if (rect.width > 0 && rect.height > 0) {
+      items.push({ el, rect, inRail: Boolean(el.closest('[data-tv-zone="rail"]')) });
+    }
+  }
+
+  if (items.length === 0) return;
+
+  const isTv = document.documentElement.classList.contains('tv-mode');
+  const scrollBehavior: ScrollBehavior = isTv ? 'auto' : 'smooth';
 
   const active = document.activeElement as HTMLElement | null;
-  if (!active || !candidates.includes(active)) {
+  const activeItem = active ? items.find((item) => item.el === active) : undefined;
+  if (!activeItem) {
     const preferred =
-      document.querySelector<HTMLElement>('[data-tv-zone="rail"] [aria-current="page"]') ??
-      candidates[0];
-    preferred.focus();
+      items.find((item) => item.inRail && item.el.getAttribute('aria-current') === 'page') ??
+      items[0];
+    preferred.el.focus({ preventScroll: isTv });
     return;
   }
 
-  const inRail = Boolean(active.closest('[data-tv-zone="rail"]'));
-  const railCandidates = candidates.filter((el) => Boolean(el.closest('[data-tv-zone="rail"]')));
-  const mainCandidates = candidates.filter((el) => !el.closest('[data-tv-zone="rail"]'));
+  const railItems = items.filter((item) => item.inRail);
+  const mainItems = items.filter((item) => !item.inRail);
 
   // Inside the TV Navigation Rail: Up/Down moves cleanly down the vertical menu without jumping into main
-  if (inRail && (direction === 'ArrowUp' || direction === 'ArrowDown')) {
-    const idx = railCandidates.indexOf(active);
+  if (activeItem.inRail && (direction === 'ArrowUp' || direction === 'ArrowDown')) {
+    const idx = railItems.indexOf(activeItem);
     if (idx !== -1) {
       const nextIdx = direction === 'ArrowDown' ? idx + 1 : idx - 1;
-      if (nextIdx >= 0 && nextIdx < railCandidates.length) {
-        const nextEl = railCandidates[nextIdx];
-        nextEl.focus();
-        nextEl.scrollIntoView({ behavior: 'smooth', block: 'nearest', inline: 'nearest' });
+      if (nextIdx >= 0 && nextIdx < railItems.length) {
+        const nextEl = railItems[nextIdx].el;
+        nextEl.focus({ preventScroll: true });
+        nextEl.scrollIntoView({ behavior: scrollBehavior, block: 'nearest', inline: 'nearest' });
       }
       return;
     }
@@ -155,22 +169,23 @@ function moveSpatialFocus(direction: 'ArrowUp' | 'ArrowDown' | 'ArrowLeft' | 'Ar
 
   // Pressing Right from the Navigation Rail always enters main content smoothly
   const pool =
-    inRail && direction === 'ArrowRight' && mainCandidates.length > 0
-      ? mainCandidates
-      : !inRail && direction === 'ArrowLeft'
-        ? mainCandidates
-        : candidates;
+    activeItem.inRail && direction === 'ArrowRight' && mainItems.length > 0
+      ? mainItems
+      : !activeItem.inRail && direction === 'ArrowLeft'
+        ? mainItems
+        : items;
 
-  const from = active.getBoundingClientRect();
+  const from = activeItem.rect;
   const fromCx = from.left + from.width / 2;
   const fromCy = from.top + from.height / 2;
 
   let bestEl: HTMLElement | null = null;
   let bestScore = Number.POSITIVE_INFINITY;
 
-  for (const el of pool) {
-    if (el === active) continue;
-    const rect = el.getBoundingClientRect();
+  for (let i = 0; i < pool.length; i++) {
+    const item = pool[i];
+    if (item.el === activeItem.el) continue;
+    const rect = item.rect;
     const cx = rect.left + rect.width / 2;
     const cy = rect.top + rect.height / 2;
     const dx = cx - fromCx;
@@ -200,27 +215,25 @@ function moveSpatialFocus(direction: 'ArrowUp' | 'ArrowDown' | 'ArrowLeft' | 'Ar
     const score = primary + secondary * 2.4;
     if (score < bestScore) {
       bestScore = score;
-      bestEl = el;
+      bestEl = item.el;
     }
   }
 
   // If pressing Left from the leftmost item in main content, cleanly return focus to the active rail item
-  if (!bestEl && !inRail && direction === 'ArrowLeft' && railCandidates.length > 0) {
-    bestEl =
-      railCandidates.find((el) => el.getAttribute('aria-current') === 'page') ??
-      railCandidates.reduce((closest, el) => {
-        const cRect = closest.getBoundingClientRect();
-        const eRect = el.getBoundingClientRect();
-        return Math.abs(eRect.top + eRect.height / 2 - fromCy) <
-          Math.abs(cRect.top + cRect.height / 2 - fromCy)
-          ? el
-          : closest;
-      }, railCandidates[0]);
+  if (!bestEl && !activeItem.inRail && direction === 'ArrowLeft' && railItems.length > 0) {
+    const activeRail =
+      railItems.find((item) => item.el.getAttribute('aria-current') === 'page') ??
+      railItems.reduce((closest, item) => {
+        const cCy = closest.rect.top + closest.rect.height / 2;
+        const eCy = item.rect.top + item.rect.height / 2;
+        return Math.abs(eCy - fromCy) < Math.abs(cCy - fromCy) ? item : closest;
+      }, railItems[0]);
+    bestEl = activeRail.el;
   }
 
   if (bestEl) {
-    bestEl.focus();
-    bestEl.scrollIntoView({ behavior: 'smooth', block: 'nearest', inline: 'nearest' });
+    bestEl.focus({ preventScroll: true });
+    bestEl.scrollIntoView({ behavior: scrollBehavior, block: 'nearest', inline: 'nearest' });
   }
 }
 
@@ -251,10 +264,13 @@ export default function App() {
   const [epgFeedStatuses, setEpgFeedStatuses] = useState<EpgFeedStatus[]>([]);
   const [isSyncingPlaylists, setIsSyncingPlaylists] = useState<boolean>(false);
   const [isSyncingEpg, setIsSyncingEpg] = useState<boolean>(false);
+  const [sleepTimerEndsAt, setSleepTimerEndsAt] = useState<number | null>(null);
+  const [sleepTimerRemainingSec, setSleepTimerRemainingSec] = useState<number | null>(null);
 
   const toastTimerRef = useRef<number | null>(null);
   const restoreFocusRef = useRef<HTMLElement | null>(null);
   const lastDpadMoveRef = useRef<number>(0);
+  const wasStreamingRef = useRef<boolean>(false);
 
   const showToast = useCallback((message: string) => {
     setToast(message);
@@ -296,12 +312,14 @@ export default function App() {
               setSourceStatuses((prev) => ({ ...prev, [status.sourceId]: status }));
             },
             onEntriesUpdate: (partial) => {
-              setParsedEntries(partial);
+              startTransition(() => setParsedEntries(partial));
             },
           });
           entries = result.entries;
-          setParsedEntries(entries);
-          setSourceStatuses(result.statuses);
+          startTransition(() => {
+            setParsedEntries(entries);
+            setSourceStatuses(result.statuses);
+          });
         } finally {
           setIsSyncingPlaylists(false);
         }
@@ -317,9 +335,9 @@ export default function App() {
           cfg.enabledEpgFeedIds
         );
         if (Object.keys(map).length > 0) {
-          setEpgMap(map);
+          startTransition(() => setEpgMap(map));
         }
-        setEpgFeedStatuses(feedResults);
+        startTransition(() => setEpgFeedStatuses(feedResults));
       } catch {
         // Keep cached EPG if remote feed times out
       } finally {
@@ -385,15 +403,31 @@ export default function App() {
     }
   }, [settings]);
 
+  // Idle-preload PlayerOverlay (HLS.js) and LiveTvView chunks right after first paint
+  // so selecting any channel or Live TV on Firestick opens instantaneously with zero chunk wait.
+  useEffect(() => {
+    const preload = () => {
+      void import('./components/PlayerOverlay');
+      void import('./components/LiveTvView');
+    };
+    const timer = window.setTimeout(preload, 550);
+    return () => window.clearTimeout(timer);
+  }, []);
+
   const handleNavigate = useCallback((nextRoute: NavRoute) => {
-    if (nextRoute !== 'detail') {
-      setPreviousRoute(nextRoute);
-    }
-    if (nextRoute === 'settings') {
-      setSettingsTab('general');
-    }
-    setRoute(nextRoute);
-    window.scrollTo({ top: 0, behavior: 'smooth' });
+    startTransition(() => {
+      if (nextRoute !== 'detail') {
+        setPreviousRoute(nextRoute);
+      }
+      if (nextRoute === 'settings') {
+        setSettingsTab('general');
+      }
+      setRoute(nextRoute);
+    });
+    window.scrollTo({
+      top: 0,
+      behavior: document.documentElement.classList.contains('tv-mode') ? 'auto' : 'smooth',
+    });
   }, []);
 
   const handleOpenSourcesSettings = useCallback(() => {
@@ -643,6 +677,80 @@ export default function App() {
     [showToast]
   );
 
+  const handleSetSleepTimer = useCallback(
+    (minutes: SleepTimerMinutes) => {
+      setSettings((prev) => ({ ...prev, sleepTimerMinutes: minutes }));
+      if (minutes === 0) {
+        setSleepTimerEndsAt(null);
+        setSleepTimerRemainingSec(null);
+        showToast('Sleep timer turned off');
+        return;
+      }
+      if (playerSession) {
+        const endsAt = Date.now() + minutes * 60_000;
+        setSleepTimerEndsAt(endsAt);
+        setSleepTimerRemainingSec(minutes * 60);
+        showToast(`Sleep timer set for ${minutes} min`);
+      } else {
+        setSleepTimerEndsAt(null);
+        setSleepTimerRemainingSec(null);
+        showToast(`Sleep timer set to ${minutes} min (arms when streaming starts)`);
+      }
+    },
+    [playerSession, showToast]
+  );
+
+  const handleExtendSleepTimer = useCallback(
+    (extraMinutes: number) => {
+      const base = Math.max(Date.now(), sleepTimerEndsAt ?? Date.now());
+      const nextEndsAt = base + extraMinutes * 60_000;
+      setSleepTimerEndsAt(nextEndsAt);
+      setSleepTimerRemainingSec(Math.max(1, Math.ceil((nextEndsAt - Date.now()) / 1000)));
+      showToast(`Sleep timer extended by ${extraMinutes} min`);
+    },
+    [showToast, sleepTimerEndsAt]
+  );
+
+  // Automatically arm configured sleep timer when streaming begins; clear active countdown when player closes
+  useEffect(() => {
+    const isStreaming = Boolean(playerSession);
+    if (isStreaming && !wasStreamingRef.current) {
+      if (settings.sleepTimerMinutes > 0) {
+        const endsAt = Date.now() + settings.sleepTimerMinutes * 60_000;
+        setSleepTimerEndsAt(endsAt);
+        setSleepTimerRemainingSec(settings.sleepTimerMinutes * 60);
+      }
+    } else if (!isStreaming && wasStreamingRef.current) {
+      setSleepTimerEndsAt(null);
+      setSleepTimerRemainingSec(null);
+    }
+    wasStreamingRef.current = isStreaming;
+  }, [playerSession, settings.sleepTimerMinutes]);
+
+  // Live 1-second sleep timer countdown & automatic stream shutdown
+  useEffect(() => {
+    if (!playerSession || sleepTimerEndsAt === null) return;
+
+    const tick = () => {
+      const remaining = Math.max(0, Math.ceil((sleepTimerEndsAt - Date.now()) / 1000));
+      setSleepTimerRemainingSec(remaining);
+      if (remaining <= 0) {
+        window.dispatchEvent(new CustomEvent('breezy-sleep-shutdown'));
+        setSleepTimerEndsAt(null);
+        setSleepTimerRemainingSec(null);
+        setPlayerSession(null);
+        requestAnimationFrame(() => {
+          restoreFocusRef.current?.focus();
+        });
+        showToast('Sleep timer ended — streaming stopped');
+      }
+    };
+
+    tick();
+    const interval = window.setInterval(tick, 1000);
+    return () => window.clearInterval(interval);
+  }, [playerSession, showToast, sleepTimerEndsAt]);
+
   const handleClearCache = useCallback(() => {
     clearAppCaches();
     setRecentChannels([]);
@@ -675,6 +783,11 @@ export default function App() {
     (transcript: string) => {
       setVoiceModalOpen(false);
       const intent = parseVoiceCommand(transcript);
+
+      if (intent.type === 'sleep_timer') {
+        handleSetSleepTimer(intent.minutes);
+        return;
+      }
 
       if (intent.type === 'player_control') {
         if (playerSession) {
@@ -731,7 +844,7 @@ export default function App() {
       setRoute('search');
       showToast(`Voice Search: "${intent.query}"`);
     },
-    [handleWatchLive, liveChannels, playerSession, showToast]
+    [handleSetSleepTimer, handleWatchLive, liveChannels, playerSession, showToast]
   );
 
   // Listen for direct Alexa / Fire OS Search Intents delivered from native MainActivity
@@ -1046,6 +1159,8 @@ export default function App() {
                   duplicateMergedCount={duplicateMergedCount}
                   onToggleSetting={handleToggleSetting}
                   onSetCellularCap={handleSetCellularCap}
+                  onSetSleepTimer={handleSetSleepTimer}
+                  sleepTimerRemainingSec={sleepTimerRemainingSec}
                   onToggleDefaultSource={handleToggleDefaultSource}
                   onToggleEpgFeed={handleToggleEpgFeed}
                   onAddCustomSource={handleAddCustomSource}
@@ -1155,6 +1270,9 @@ export default function App() {
             onStreamDead={handleStreamDead}
             onChannelStep={handleChannelStep}
             onActivateVoiceSearch={handleActivateVoiceSearch}
+            sleepTimerRemainingSec={sleepTimerRemainingSec}
+            onSetSleepTimer={handleSetSleepTimer}
+            onExtendSleepTimer={handleExtendSleepTimer}
             onClose={handleClosePlayer}
           />
         </Suspense>

@@ -1,4 +1,4 @@
-import type { NavRoute } from '../data/catalog';
+import type { NavRoute, SleepTimerMinutes } from '../data/catalog';
 
 export type FireRemoteAction =
   | 'UP'
@@ -141,6 +141,7 @@ export function mapKeyboardEventToFireAction(
 export type ParsedVoiceIntent =
   | { type: 'navigate'; route: Exclude<NavRoute, 'detail'>; settingsTab?: 'general' | 'sources' | 'updates' }
   | { type: 'player_control'; command: 'play' | 'pause' | 'rewind' | 'fast_forward' | 'mute' | 'unmute' | 'captions_on' | 'captions_off' | 'close' }
+  | { type: 'sleep_timer'; minutes: SleepTimerMinutes }
   | { type: 'play_query'; query: string }
   | { type: 'search_query'; query: string };
 
@@ -183,6 +184,28 @@ export function parseVoiceCommand(rawTranscript: string): ParsedVoiceIntent {
   }
   if (/^(exit|close)\s+(player|video|stream)$/.test(lower)) {
     return { type: 'player_control', command: 'close' };
+  }
+
+  // Sleep timer voice commands ("set sleep timer to 60 minutes", "sleep timer 2 hours", "turn off sleep timer")
+  if (/(cancel|stop|disable|turn off|clear)\s+(the\s+)?sleep\s*timer|sleep\s*timer\s+(off|cancel)/.test(lower)) {
+    return { type: 'sleep_timer', minutes: 0 };
+  }
+  if (/sleep\s*timer/.test(lower)) {
+    if (/(180|3\s*hours?|three\s*hours?)/.test(lower)) {
+      return { type: 'sleep_timer', minutes: 180 };
+    }
+    if (/(120|2\s*hours?|two\s*hours?)/.test(lower)) {
+      return { type: 'sleep_timer', minutes: 120 };
+    }
+    if (/(90|1\.5\s*hours?|one\s+and\s+a\s+half\s*hours?)/.test(lower)) {
+      return { type: 'sleep_timer', minutes: 90 };
+    }
+    if (/(60|1\s*hour|an\s*hour|one\s*hour)/.test(lower)) {
+      return { type: 'sleep_timer', minutes: 60 };
+    }
+    if (/(30|half\s+(?:an\s+)?hour)/.test(lower)) {
+      return { type: 'sleep_timer', minutes: 30 };
+    }
   }
 
   // Direct navigation commands

@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { startTransition, useCallback, useMemo, useState } from 'react';
 import { Bookmark, Check, Info, Play, Radio, SlidersHorizontal } from 'lucide-react';
 import type { LiveChannel } from '../data/catalog';
 import type { AdaptiveLayoutState } from '../services/windowClassEngine';
@@ -35,6 +35,11 @@ export function HomeView({
   onOpenSourcesSettings,
 }: HomeViewProps) {
   const [selectedHeroId, setSelectedHeroId] = useState<string | null>(null);
+  const handlePreviewChannel = useCallback((id: string) => {
+    startTransition(() => {
+      setSelectedHeroId((prev) => (prev === id ? prev : id));
+    });
+  }, []);
 
   const channelById = useMemo(
     () => new Map(liveChannels.map((ch) => [ch.id, ch])),
@@ -327,10 +332,10 @@ export function HomeView({
               <button
                 key={`recent-${ch.id}`}
                 type="button"
-                onFocus={() => setSelectedHeroId(ch.id)}
-                onMouseEnter={() => setSelectedHeroId(ch.id)}
+                onFocus={() => handlePreviewChannel(ch.id)}
+                onMouseEnter={() => handlePreviewChannel(ch.id)}
                 onClick={() => onWatchLive(ch)}
-                className={`group flex cursor-pointer flex-col overflow-hidden rounded-2xl border border-outline bg-surface-container text-left transition-transform duration-150 hover:scale-[1.03] hover:border-primary focus:scale-[1.03] focus:outline-none focus-visible:ring-[3px] focus-visible:ring-primary ${
+                className={`tv-card group flex cursor-pointer flex-col overflow-hidden rounded-2xl border border-outline bg-surface-container text-left transition-transform duration-150 hover:scale-[1.03] hover:border-primary focus:scale-[1.03] focus:outline-none focus-visible:ring-[3px] focus-visible:ring-primary ${
                   compactScroll ? 'w-[240px] shrink-0' : 'h-full'
                 }`}
               >
@@ -387,10 +392,10 @@ export function HomeView({
             <button
               key={ch.id}
               type="button"
-              onFocus={() => setSelectedHeroId(ch.id)}
-              onMouseEnter={() => setSelectedHeroId(ch.id)}
+              onFocus={() => handlePreviewChannel(ch.id)}
+              onMouseEnter={() => handlePreviewChannel(ch.id)}
               onClick={() => onWatchLive(ch)}
-              className={`group flex cursor-pointer flex-col overflow-hidden rounded-2xl bg-surface-container text-left transition-transform duration-150 focus:scale-[1.03] focus:outline-none focus-visible:ring-[3px] focus-visible:ring-primary ${
+              className={`tv-card group flex cursor-pointer flex-col overflow-hidden rounded-2xl bg-surface-container text-left transition-transform duration-150 focus:scale-[1.03] focus:outline-none focus-visible:ring-[3px] focus-visible:ring-primary ${
                 compactScroll ? 'w-[248px] shrink-0' : 'h-full'
               } ${
                 idx === 0 && ch.id === heroChannel.id
@@ -449,10 +454,10 @@ export function HomeView({
               <button
                 key={`mv-${ch.id}`}
                 type="button"
-                onFocus={() => setSelectedHeroId(ch.id)}
-                onMouseEnter={() => setSelectedHeroId(ch.id)}
+                onFocus={() => handlePreviewChannel(ch.id)}
+                onMouseEnter={() => handlePreviewChannel(ch.id)}
                 onClick={() => onOpenDetail(ch.id)}
-                className={`group flex cursor-pointer flex-col overflow-hidden rounded-2xl border border-outline bg-surface-container text-left transition-transform duration-150 hover:scale-[1.03] hover:border-primary focus:scale-[1.03] focus:outline-none focus-visible:ring-[3px] focus-visible:ring-primary ${
+                className={`tv-card group flex cursor-pointer flex-col overflow-hidden rounded-2xl border border-outline bg-surface-container text-left transition-transform duration-150 hover:scale-[1.03] hover:border-primary focus:scale-[1.03] focus:outline-none focus-visible:ring-[3px] focus-visible:ring-primary ${
                   compactScroll ? 'w-[240px] shrink-0' : 'h-full'
                 }`}
               >
@@ -496,10 +501,10 @@ export function HomeView({
               <button
                 key={`ns-${ch.id}`}
                 type="button"
-                onFocus={() => setSelectedHeroId(ch.id)}
-                onMouseEnter={() => setSelectedHeroId(ch.id)}
+                onFocus={() => handlePreviewChannel(ch.id)}
+                onMouseEnter={() => handlePreviewChannel(ch.id)}
                 onClick={() => onWatchLive(ch)}
-                className={`group flex cursor-pointer flex-col overflow-hidden rounded-2xl border border-outline bg-surface-container text-left transition-transform duration-150 hover:scale-[1.03] hover:border-primary focus:scale-[1.03] focus:outline-none focus-visible:ring-[3px] focus-visible:ring-primary ${
+                className={`tv-card group flex cursor-pointer flex-col overflow-hidden rounded-2xl border border-outline bg-surface-container text-left transition-transform duration-150 hover:scale-[1.03] hover:border-primary focus:scale-[1.03] focus:outline-none focus-visible:ring-[3px] focus-visible:ring-primary ${
                   compactScroll ? 'w-[240px] shrink-0' : 'h-full'
                 }`}
               >
@@ -546,10 +551,10 @@ export function HomeView({
               <button
                 key={`ek-${ch.id}`}
                 type="button"
-                onFocus={() => setSelectedHeroId(ch.id)}
-                onMouseEnter={() => setSelectedHeroId(ch.id)}
+                onFocus={() => handlePreviewChannel(ch.id)}
+                onMouseEnter={() => handlePreviewChannel(ch.id)}
                 onClick={() => onOpenDetail(ch.id)}
-                className={`group flex cursor-pointer flex-col overflow-hidden rounded-2xl border border-outline bg-surface-container text-left transition-transform duration-150 hover:scale-[1.03] hover:border-primary focus:scale-[1.03] focus:outline-none focus-visible:ring-[3px] focus-visible:ring-primary ${
+                className={`tv-card group flex cursor-pointer flex-col overflow-hidden rounded-2xl border border-outline bg-surface-container text-left transition-transform duration-150 hover:scale-[1.03] hover:border-primary focus:scale-[1.03] focus:outline-none focus-visible:ring-[3px] focus-visible:ring-primary ${
                   compactScroll ? 'w-[240px] shrink-0' : 'h-full'
                 }`}
               >
