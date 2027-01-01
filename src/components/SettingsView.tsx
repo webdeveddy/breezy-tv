@@ -123,6 +123,7 @@ export function SettingsView({
   onSignOut,
 }: SettingsViewProps) {
   const [activeTab, setActiveTab] = useState<SettingsTab>(initialTab);
+  const [manualCheckNonce, setManualCheckNonce] = useState(0);
   const [cacheCleared, setCacheCleared] = useState(false);
   const [displayProfile, setDisplayProfile] = useState<DeviceDisplayProfile>(() =>
     detectDeviceDisplayProfile()
@@ -371,10 +372,13 @@ export function SettingsView({
             <div className="flex flex-wrap items-center gap-3">
               <button
                 type="button"
-                onClick={() => setActiveTab('updates')}
-                className="cursor-pointer rounded-full border border-primary/60 bg-primary/15 px-6 py-2.5 font-label text-base font-semibold text-primary transition-colors hover:bg-primary hover:text-on-primary focus:outline-none focus-visible:ring-2 focus-visible:ring-primary whitespace-nowrap"
+                onClick={() => {
+                  setActiveTab('updates');
+                  setManualCheckNonce((n) => n + 1);
+                }}
+                className="cursor-pointer rounded-full bg-primary px-6 py-2.5 font-label text-base font-semibold text-on-primary shadow-lg transition-transform hover:scale-105 focus:outline-none focus-visible:ring-4 focus-visible:ring-primary/50 whitespace-nowrap"
               >
-                Open Updates
+                Check for Updates
               </button>
               <button
                 type="button"
@@ -421,7 +425,10 @@ export function SettingsView({
       )}
 
       {activeTab === 'updates' && (
-        <UpdatesSettingsPanel onUpdateCommitted={onUpdateCommitted} />
+        <UpdatesSettingsPanel
+          triggerManualCheckNonce={manualCheckNonce}
+          onUpdateCommitted={onUpdateCommitted}
+        />
       )}
     </div>
   );

@@ -96,8 +96,8 @@ jobs:
         if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || 'v4.2.0' }}
-          name: Breezy TV ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || 'v4.2.0' }}
+          tag_name: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || format('v4.2.{0}', github.run_number) }}
+          name: Breezy TV ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || format('v4.2.{0}', github.run_number) }}
           files: |
             release-artifacts/breezy-tv.apk
             release-artifacts/SHA256SUMS.txt

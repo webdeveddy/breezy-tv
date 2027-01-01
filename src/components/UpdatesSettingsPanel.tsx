@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   AlertCircle,
   CheckCircle2,
@@ -15,16 +15,22 @@ import {
   fetchLocalUpdaterStatus,
   formatByteSize,
   runAtomicGitHubInstall,
+  triggerApkDownload,
   type LocalManifest,
   type UpdateCheckSummary,
   type UpdateProgressEvent,
 } from '../services/githubUpdaterClient';
 
 interface UpdatesSettingsPanelProps {
+  /** Only set true when user explicitly clicked "Check for Updates" from Settings -> General */
+  triggerManualCheckNonce?: number;
   onUpdateCommitted?: (message: string) => void;
 }
 
-export function UpdatesSettingsPanel({ onUpdateCommitted }: UpdatesSettingsPanelProps) {
+export function UpdatesSettingsPanel({
+  triggerManualCheckNonce = 0,
+  onUpdateCommitted,
+}: UpdatesSettingsPanelProps) {
   const [manifest, setManifest] = useState<LocalManifest | null>(null);
   const [checking, setChecking] = useState(false);
   const [installing, setInstalling] = useState(false);
@@ -33,6 +39,7 @@ export function UpdatesSettingsPanel({ onUpdateCommitted }: UpdatesSettingsPanel
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
   const installAbortRef = useRef<AbortController | null>(null);
+  const lastHandledNonceRef = useRef<number>(0);
 
   // Read local_manifest.json ONLY on open — NEVER contacts GitHub automatically
   useEffect(() => {
@@ -49,7 +56,7 @@ export function UpdatesSettingsPanel({ onUpdateCommitted }: UpdatesSettingsPanel
     };
   }, []);
 
-  const handleManualCheck = async () => {
+  const handleManualCheck = useCallback(async () => {
     setChecking(true);
     setErrorMessage(null);
     setProgress(null);
@@ -67,9 +74,20 @@ export function UpdatesSettingsPanel({ onUpdateCommitted }: UpdatesSettingsPanel
     } finally {
       setChecking(false);
     }
-  };
+  }, []);
 
-  const handleInstallUpdate = async () => {
+  // Only triggers when user explicitly pressed the "Check for Updates" button from Settings -> General
+  useEffect(() => {
+    if (
+      triggerManualCheckNonce > 0 &&
+      triggerManualCheckNonce !== lastHandledNonceRef.current
+    ) {
+      lastHandledNonceRef.current = triggerManualCheckNonce;
+      void handleManualCheck();
+    }
+  }, [handleManualCheck, triggerManualCheckNonce]);
+
+  const handleInstallUpdate = async (forceApk = false) => {
     if (!summary) return;
     setInstalling(true);
     setErrorMessage(null);
@@ -86,7 +104,7 @@ export function UpdatesSettingsPanel({ onUpdateCommitted }: UpdatesSettingsPanel
     try {
       const terminal = await runAtomicGitHubInstall(
         summary,
-        { installApk: true, installFiles: true },
+        { installApk: true, installFiles: true, forceApk },
         (evt) => {
           setProgress(evt);
           if (evt.manifest) {
@@ -128,6 +146,9 @@ export function UpdatesSettingsPanel({ onUpdateCommitted }: UpdatesSettingsPanel
   };
 
   const syncedFileCount = manifest ? Object.keys(manifest.files).length : 0;
+  const apkInstallHref =
+    manifest?.stagedApkUrl ||
+    '/api/updater/staged-apk';
 
   return (
     <div className="flex flex-col gap-7">
@@ -151,10 +172,10 @@ export function UpdatesSettingsPanel({ onUpdateCommitted }: UpdatesSettingsPanel
             Installed v{manifest?.installedVersion ?? '4.2.0'} · {syncedFileCount} synced files
           </p>
           <p className="font-body text-xs text-on-surface-variant">
-            Never polls in the background or on startup. Checks run strictly when you press Check for Updates.
+            Click Check for Updates as often as needed—never polls automatically in the background.
             {manifest?.lastCheckedAt
               ? ` Last checked ${new Date(manifest.lastCheckedAt).toLocaleString()}.`
-              : ' Not checked yet.'}
+              : ' Ready for your first manual check.'}
           </p>
         </div>
 
@@ -224,13 +245,22 @@ export function UpdatesSettingsPanel({ onUpdateCommitted }: UpdatesSettingsPanel
               {progress?.currentItem ? ` · ${progress.currentItem}` : ''}
             </span>
 
-            {installing && (
+            {installing ? (
               <button
                 type="button"
                 onClick={handleCancelInstall}
                 className="cursor-pointer rounded-full border border-live bg-surface-container-low px-5 py-2 font-label text-sm font-semibold text-on-surface hover:bg-live hover:text-on-live focus:outline-none focus-visible:ring-2 focus-visible:ring-live"
               >
                 Cancel &amp; Rollback
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={handleManualCheck}
+                className="inline-flex cursor-pointer items-center gap-2 rounded-full border border-outline bg-surface-container-low px-5 py-2 font-label text-sm font-semibold text-primary hover:border-primary focus:outline-none focus-visible:ring-2 focus-visible:ring-primary"
+              >
+                <RefreshCw className="h-4 w-4" aria-hidden="true" />
+                <span>Check Again</span>
               </button>
             )}
           </div>
@@ -246,17 +276,17 @@ export function UpdatesSettingsPanel({ onUpdateCommitted }: UpdatesSettingsPanel
           <div className="flex flex-wrap items-center justify-between gap-4">
             <div className="flex flex-col gap-1">
               <h3 className="font-headline text-[24px] font-bold text-on-surface">
-                {summary.hasUpdates ? 'Verified Updates Available' : 'Breezy TV Is Up to Date'}
+                {summary.hasUpdates ? 'Verified Updates Available' : 'Latest Build Verified'}
               </h3>
               <p className="font-body text-base text-on-surface-variant">
                 {summary.hasUpdates
                   ? `Review changes below before staging into update_staging/ (${formatByteSize(summary.totalChangeBytes)} total).`
-                  : 'All repository configs, assets, and release versions match your local manifest.'}
+                  : 'You are on the latest version. You can still reinstall the latest APK or re-check anytime.'}
               </p>
             </div>
             <span className="rounded-full border border-outline bg-surface-container-high px-4 py-1.5 font-label text-sm font-semibold text-primary tabular-nums">
               {summary.changedFiles.length} file{summary.changedFiles.length === 1 ? '' : 's'} ·{' '}
-              {summary.latestRelease?.isNewer ? summary.latestRelease.tagName : `v${summary.installedVersion}`}
+              {summary.latestRelease ? summary.latestRelease.tagName : `v${summary.installedVersion}`}
             </span>
           </div>
 
@@ -276,7 +306,7 @@ export function UpdatesSettingsPanel({ onUpdateCommitted }: UpdatesSettingsPanel
                   <Package className="h-5 w-5 text-primary" aria-hidden="true" />
                   <span className="font-headline text-xl font-semibold text-on-surface">
                     Release {summary.latestRelease.tagName}
-                    {summary.latestRelease.isNewer ? ' (New Version)' : ' (Installed)'}
+                    {summary.latestRelease.isNewer ? ' (New Version)' : ' (Current Release)'}
                   </span>
                 </div>
                 {summary.latestRelease.apkAsset && (
@@ -319,25 +349,45 @@ export function UpdatesSettingsPanel({ onUpdateCommitted }: UpdatesSettingsPanel
             </div>
           )}
 
-          {/* Explicit Install / Cancel D-Pad Buttons */}
+          {/* Explicit Install / Reinstall / Cancel D-Pad Buttons */}
           <div className="flex flex-wrap items-center gap-3.5 pt-2">
-            {summary.hasUpdates && (
+            {summary.hasUpdates ? (
               <button
                 type="button"
                 disabled={installing}
-                onClick={handleInstallUpdate}
+                onClick={() => handleInstallUpdate(false)}
                 className="inline-flex cursor-pointer items-center gap-2.5 rounded-full bg-primary px-7 py-3 font-body text-lg font-semibold text-on-primary shadow-xl transition-transform hover:scale-105 focus:outline-none focus-visible:ring-4 focus-visible:ring-primary/50 disabled:opacity-60"
               >
                 <Download className="h-5 w-5" aria-hidden="true" />
                 <span>Install Update</span>
               </button>
-            )}
+            ) : summary.latestRelease?.apkAsset ? (
+              <button
+                type="button"
+                disabled={installing}
+                onClick={() => handleInstallUpdate(true)}
+                className="inline-flex cursor-pointer items-center gap-2.5 rounded-full bg-primary px-7 py-3 font-body text-lg font-semibold text-on-primary shadow-xl transition-transform hover:scale-105 focus:outline-none focus-visible:ring-4 focus-visible:ring-primary/50 disabled:opacity-60"
+              >
+                <Download className="h-5 w-5" aria-hidden="true" />
+                <span>Reinstall Latest APK ({summary.latestRelease.tagName})</span>
+              </button>
+            ) : null}
+
+            <button
+              type="button"
+              disabled={checking || installing}
+              onClick={handleManualCheck}
+              className="inline-flex cursor-pointer items-center gap-2 rounded-full border border-outline bg-surface-container-low px-6 py-3 font-body text-lg font-semibold text-on-surface hover:border-primary focus:outline-none focus-visible:ring-2 focus-visible:ring-primary disabled:opacity-50"
+            >
+              <RefreshCw className={`h-5 w-5 ${checking ? 'animate-spin' : ''}`} aria-hidden="true" />
+              <span>Check Again</span>
+            </button>
 
             <button
               type="button"
               disabled={installing}
               onClick={() => setSummary(null)}
-              className="cursor-pointer rounded-full border border-outline bg-surface-container-low px-7 py-3 font-body text-lg font-semibold text-on-surface hover:border-primary focus:outline-none focus-visible:ring-2 focus-visible:ring-primary disabled:opacity-50"
+              className="cursor-pointer rounded-full border border-outline bg-surface-container-low px-7 py-3 font-body text-lg font-semibold text-on-surface-variant hover:border-primary hover:text-on-surface focus:outline-none focus-visible:ring-2 focus-visible:ring-primary disabled:opacity-50"
             >
               Cancel
             </button>
@@ -356,21 +406,23 @@ export function UpdatesSettingsPanel({ onUpdateCommitted }: UpdatesSettingsPanel
               Verified APK Ready: {manifest.stagedApkName} ({manifest.stagedApkVersion})
             </span>
             <span className="font-body text-sm text-on-surface-variant tabular-nums">
-              Size: {formatByteSize(manifest.stagedApkSize ?? 0)} · SHA-256:{' '}
-              {manifest.stagedApkSha256?.slice(0, 16)}...
+              Size: {formatByteSize(manifest.stagedApkSize ?? 0)}
+              {manifest.stagedApkSha256
+                ? ` · SHA-256: ${manifest.stagedApkSha256.slice(0, 16)}...`
+                : ''}
             </span>
             <span className="font-body text-xs text-on-surface-variant">
-              On Fire TV Stick: allow Install Unknown Apps (REQUEST_INSTALL_PACKAGES) under Settings → My Fire TV → Developer Options to launch Android&apos;s FileProvider installer.
+              On Fire TV Stick: allow Install Unknown Apps (REQUEST_INSTALL_PACKAGES) under Settings → My Fire TV → Developer Options to install directly.
             </span>
           </div>
-          <a
-            href="/api/updater/staged-apk"
-            download={manifest.stagedApkName}
+          <button
+            type="button"
+            onClick={() => triggerApkDownload(apkInstallHref, manifest.stagedApkName || 'breezy-tv.apk')}
             className="inline-flex shrink-0 cursor-pointer items-center gap-2 rounded-full bg-primary px-6 py-3 font-label text-base font-semibold text-on-primary shadow-lg transition-transform hover:scale-105 focus:outline-none focus-visible:ring-4 focus-visible:ring-primary/50 whitespace-nowrap"
           >
             <Download className="h-5 w-5" aria-hidden="true" />
             <span>Install Verified APK</span>
-          </a>
+          </button>
         </section>
       )}
     </div>
