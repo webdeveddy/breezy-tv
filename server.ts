@@ -138,7 +138,7 @@ async function startServer() {
    */
   app.get('/api/stream/proxy', async (req, res) => {
     const rawUrl = typeof req.query.url === 'string' ? req.query.url.trim() : '';
-    if (!rawUrl || rawUrl.length > 2048) {
+    if (!rawUrl || rawUrl.length > 12288) {
       res.status(400).json({ error: 'Missing or invalid stream url parameter.' });
       return;
     }
@@ -149,10 +149,16 @@ async function startServer() {
     });
 
     try {
+      const forwardHeaders: Record<string, string> = {};
+      if (typeof req.headers.range === 'string' && /^bytes=\d*-\d*$/.test(req.headers.range)) {
+        forwardHeaders.Range = req.headers.range;
+      }
+
       const upstream = await safeFetchExternal(rawUrl, {
         timeoutMs: 12000,
-        maxRedirects: 5,
+        maxRedirects: 6,
         requireBuiltinAllowlist: false,
+        headers: forwardHeaders,
         signal: abortController.signal,
       });
 
@@ -187,6 +193,11 @@ async function startServer() {
       }
 
       const buf = await readResponseBufferBounded(upstream, MAX_PROXY_SEGMENT_BYTES);
+      const contentRange = upstream.headers.get('content-range');
+      if (upstream.status === 206 && contentRange) {
+        res.status(206);
+        res.setHeader('Content-Range', contentRange);
+      }
       res.setHeader('Content-Type', ct || 'video/mp2t');
       res.send(buf);
     } catch (err) {

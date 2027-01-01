@@ -24,11 +24,13 @@ import android.os.Build;
 import android.os.Bundle;
 import android.provider.Settings;
 import android.speech.RecognizerIntent;
+import android.util.DisplayMetrics;
 import android.util.Rational;
 import android.view.KeyEvent;
 import android.view.View;
 import android.view.Window;
 import android.webkit.JavascriptInterface;
+import android.webkit.WebSettings;
 import android.webkit.WebView;
 import androidx.core.graphics.Insets;
 import androidx.core.view.ViewCompat;
@@ -57,6 +59,7 @@ public class MainActivity extends BridgeActivity {
     private boolean pendingVoiceAutoPlay = false;
     private volatile boolean isPlaybackActive = false;
     private boolean receiversRegistered = false;
+    private boolean tvWebViewConfigured = false;
 
     private AudioManager audioManager;
     private AudioFocusRequest audioFocusRequest;
@@ -89,6 +92,9 @@ public class MainActivity extends BridgeActivity {
     public void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         audioManager = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
+        if (isTvDevice()) {
+            setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE);
+        }
         configureEdgeToEdge();
         attachFireRemoteBridge();
         registerMediaReceivers();
@@ -206,7 +212,12 @@ public class MainActivity extends BridgeActivity {
             return true;
         }
         PackageManager pm = getPackageManager();
-        return pm != null && pm.hasSystemFeature(PackageManager.FEATURE_LEANBACK);
+        if (pm != null && pm.hasSystemFeature(PackageManager.FEATURE_LEANBACK)) {
+            return true;
+        }
+        String manufacturer = Build.MANUFACTURER != null ? Build.MANUFACTURER.toLowerCase() : "";
+        String model = Build.MODEL != null ? Build.MODEL.toUpperCase() : "";
+        return manufacturer.contains("amazon") && model.startsWith("AFT");
     }
 
     private boolean isLowRamDevice() {
@@ -311,10 +322,26 @@ public class MainActivity extends BridgeActivity {
         }
     }
 
+    private void configureTvWebViewSettings(WebView webView) {
+        if (tvWebViewConfigured || webView == null || !isTvDevice()) return;
+        WebSettings ws = webView.getSettings();
+        if (ws != null) {
+            // Fire TV / Firestick only: enable overview wide viewport & lock textZoom=100%
+            // so the 1440px TV menu zooms out cleanly to 100% visibility instead of 2x zoomed 960x540.
+            ws.setUseWideViewPort(true);
+            ws.setLoadWithOverviewMode(true);
+            ws.setTextZoom(100);
+            ws.setSupportZoom(false);
+            ws.setBuiltInZoomControls(false);
+        }
+        tvWebViewConfigured = true;
+    }
+
     private void attachFireRemoteBridge() {
         if (this.bridge == null) return;
         WebView webView = this.bridge.getWebView();
         if (webView == null) return;
+        configureTvWebViewSettings(webView);
         webView.addJavascriptInterface(new FireRemoteJsBridge(), "BreezyFireRemote");
     }
 
@@ -521,12 +548,16 @@ public class MainActivity extends BridgeActivity {
         @JavascriptInterface
         public String getDeviceInfo() {
             try {
+                DisplayMetrics metrics = getResources().getDisplayMetrics();
                 JSONObject json = new JSONObject();
                 json.put("isTvMode", isTvDevice());
                 json.put("isLowRam", isLowRamDevice());
                 json.put("isMetered", isMeteredNetwork());
                 json.put("sdkInt", Build.VERSION.SDK_INT);
                 json.put("supportsPiP", supportsPictureInPictureMode());
+                json.put("density", metrics != null ? metrics.density : 2.0f);
+                json.put("physicalWidth", metrics != null ? metrics.widthPixels : 1920);
+                json.put("physicalHeight", metrics != null ? metrics.heightPixels : 1080);
                 return json.toString();
             } catch (Exception ex) {
                 return "{\"isTvMode\":false,\"isLowRam\":false,\"isMetered\":false,\"sdkInt\":34,\"supportsPiP\":false}";

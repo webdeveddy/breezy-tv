@@ -137,12 +137,14 @@ export function HomeView({
     );
   }
 
+  const isTv = layout.isTvMode;
+
   return (
-    <div className="flex flex-1 min-w-0 flex-col gap-8 lg:gap-11">
+    <div className={isTv ? 'flex flex-1 min-w-0 flex-col gap-6' : 'flex flex-1 min-w-0 flex-col gap-8 lg:gap-11'}>
       {/* Desktop / Tablet / TV Header with Breezy TV Brand Identity */}
       {!layout.useBottomNav && (
         <header className="flex flex-wrap items-center justify-between gap-4">
-          <BreezyBrandLockup size="md" />
+          <BreezyBrandLockup size={isTv ? 'sm' : 'md'} />
           <div className="flex items-center gap-3">
             <span className="font-body text-sm font-medium text-on-surface-variant tabular-nums">
               {isSyncingPlaylists
@@ -154,7 +156,9 @@ export function HomeView({
             <button
               type="button"
               onClick={onOpenSourcesSettings}
-              className="inline-flex min-h-[40px] cursor-pointer items-center gap-2 rounded-full border border-outline bg-surface-container px-4 py-2 font-label text-sm font-semibold text-on-surface transition-colors hover:border-primary focus:outline-none focus-visible:ring-2 focus-visible:ring-primary"
+              className={`inline-flex cursor-pointer items-center gap-2 rounded-full border border-outline bg-surface-container px-4 font-label text-sm font-semibold text-on-surface transition-colors hover:border-primary focus:outline-none focus-visible:ring-2 focus-visible:ring-primary ${
+                isTv ? 'min-h-[2.3rem] py-1.5' : 'min-h-[40px] py-2'
+              }`}
             >
               <SlidersHorizontal className="h-4 w-4 text-primary" aria-hidden="true" />
               <span>Sources</span>
@@ -166,9 +170,17 @@ export function HomeView({
       {/* 1. Featured Live Broadcast Hero Showcase */}
       <section
         aria-label="Featured Live Broadcast"
-        className="grid grid-cols-1 overflow-hidden rounded-3xl border border-outline bg-surface-container/90 shadow-2xl backdrop-blur-xl lg:grid-cols-12"
+        className={`grid overflow-hidden rounded-3xl border border-outline bg-surface-container/90 shadow-2xl backdrop-blur-xl ${
+          isTv ? 'grid-cols-12' : 'grid-cols-1 lg:grid-cols-12'
+        }`}
       >
-        <div className="flex flex-col justify-between gap-5 p-6 sm:p-8 lg:col-span-7 lg:p-10">
+        <div
+          className={`flex flex-col justify-between ${
+            isTv
+              ? 'col-span-7 gap-3.5 p-5'
+              : 'gap-5 p-6 sm:p-8 lg:col-span-7 lg:p-10'
+          }`}
+        >
           <div className="flex flex-col gap-3">
             <div className="flex flex-wrap items-center gap-2.5">
               <span className="inline-flex items-center gap-2 rounded-full border border-outline bg-surface-container-high px-3.5 py-1">
@@ -185,16 +197,26 @@ export function HomeView({
               </span>
             </div>
 
-            <h1 className="font-display text-[28px] font-bold leading-[1.08] tracking-[-0.02em] text-on-surface text-balance sm:text-[38px] lg:text-[46px]">
+            <h1
+              className={`font-display font-bold leading-[1.08] tracking-[-0.02em] text-on-surface text-balance ${
+                isTv
+                  ? 'text-[2.1rem]'
+                  : 'text-[28px] sm:text-[38px] lg:text-[46px]'
+              }`}
+            >
               {heroChannel.currentShow}
             </h1>
 
-            <p className="line-clamp-3 max-w-2xl font-body text-base leading-relaxed text-on-surface-variant text-pretty sm:text-lg">
+            <p
+              className={`max-w-2xl font-body leading-relaxed text-on-surface-variant text-pretty ${
+                isTv ? 'line-clamp-2 text-[0.95rem]' : 'line-clamp-3 text-base sm:text-lg'
+              }`}
+            >
               {heroChannel.description}
             </p>
           </div>
 
-          <div className="flex flex-col gap-4">
+          <div className="flex flex-col gap-3">
             {heroChannel.hasEpg && heroChannel.progress > 0 && (
               <div className="flex items-center gap-3">
                 <div className="h-1.5 flex-1 overflow-hidden rounded-full bg-surface-container-high">
@@ -209,11 +231,15 @@ export function HomeView({
               </div>
             )}
 
-            <div className="flex flex-wrap items-center gap-3">
+            <div className="flex flex-wrap items-center gap-2.5">
               <button
                 type="button"
                 onClick={() => onWatchLive(heroChannel)}
-                className="inline-flex min-h-[48px] cursor-pointer items-center justify-center gap-2.5 rounded-full bg-primary px-7 py-3 font-body text-base font-semibold text-on-primary shadow-xl transition-transform duration-150 hover:scale-[1.03] focus:scale-[1.03] focus:outline-none focus-visible:ring-4 focus-visible:ring-primary/50 sm:px-8 sm:text-lg whitespace-nowrap"
+                className={`inline-flex cursor-pointer items-center justify-center gap-2 rounded-full bg-primary font-body font-semibold text-on-primary shadow-xl transition-transform duration-150 hover:scale-[1.03] focus:scale-[1.03] focus:outline-none focus-visible:ring-4 focus-visible:ring-primary/50 whitespace-nowrap ${
+                  isTv
+                    ? 'min-h-[2.6rem] px-5 py-2 text-[0.95rem]'
+                    : 'min-h-[48px] px-7 py-3 text-base sm:px-8 sm:text-lg'
+                }`}
               >
                 <Play className="h-5 w-5 fill-current" aria-hidden="true" />
                 <span>Watch Live</span>
@@ -222,7 +248,11 @@ export function HomeView({
               <button
                 type="button"
                 onClick={() => onOpenDetail(heroChannel.id)}
-                className="inline-flex min-h-[48px] cursor-pointer items-center justify-center gap-2 rounded-full border border-outline bg-secondary/85 px-6 py-3 font-body text-base font-semibold text-on-secondary transition-colors hover:border-primary focus:outline-none focus-visible:ring-2 focus-visible:ring-primary whitespace-nowrap"
+                className={`inline-flex cursor-pointer items-center justify-center gap-2 rounded-full border border-outline bg-secondary/85 font-body font-semibold text-on-secondary transition-colors hover:border-primary focus:outline-none focus-visible:ring-2 focus-visible:ring-primary whitespace-nowrap ${
+                  isTv
+                    ? 'min-h-[2.6rem] px-4 py-2 text-[0.95rem]'
+                    : 'min-h-[48px] px-6 py-3 text-base'
+                }`}
               >
                 <Info className="h-5 w-5" aria-hidden="true" />
                 <span>Guide &amp; Details</span>
@@ -232,7 +262,11 @@ export function HomeView({
                 type="button"
                 onClick={() => onToggleFavorite(heroChannel.id, heroChannel.name)}
                 aria-pressed={isHeroSaved}
-                className={`inline-flex min-h-[48px] cursor-pointer items-center justify-center gap-2 rounded-full border px-5 py-3 font-body text-base font-semibold transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-primary whitespace-nowrap ${
+                className={`inline-flex cursor-pointer items-center justify-center gap-2 rounded-full border font-body font-semibold transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-primary whitespace-nowrap ${
+                  isTv
+                    ? 'min-h-[2.6rem] px-4 py-2 text-[0.95rem]'
+                    : 'min-h-[48px] px-5 py-3 text-base'
+                } ${
                   isHeroSaved
                     ? 'border-primary bg-primary/15 text-primary'
                     : 'border-outline bg-surface-container-low text-on-surface hover:border-primary'
@@ -249,7 +283,13 @@ export function HomeView({
           </div>
         </div>
 
-        <div className="relative min-h-[200px] border-t border-outline lg:col-span-5 lg:min-h-[300px] lg:border-t-0 lg:border-l">
+        <div
+          className={`relative border-outline ${
+            isTv
+              ? 'col-span-5 min-h-[14rem] border-l'
+              : 'min-h-[200px] border-t lg:col-span-5 lg:min-h-[300px] lg:border-t-0 lg:border-l'
+          }`}
+        >
           <ChannelArtwork
             channel={heroChannel}
             variant="hero"

@@ -103,6 +103,25 @@
   display: none;
 }
 
+/* Fire TV / Firestick only: clean 100% menu viewport framing & D-pad focus scroll margins */
+html.tv-mode {
+  overflow-x: hidden;
+}
+
+html.tv-mode button,
+html.tv-mode a,
+html.tv-mode input {
+  scroll-margin-block: 3rem;
+}
+
+html.tv-mode .tv-rail {
+  scrollbar-width: none;
+}
+
+html.tv-mode .tv-rail::-webkit-scrollbar {
+  display: none;
+}
+
 @media (prefers-reduced-motion: reduce) {
   *,
   *::before,

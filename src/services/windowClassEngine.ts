@@ -15,6 +15,9 @@ export interface NativeDeviceInfo {
   isMetered: boolean;
   sdkInt: number;
   supportsPiP: boolean;
+  density?: number;
+  physicalWidth?: number;
+  physicalHeight?: number;
 }
 
 export interface AdaptiveLayoutState {
@@ -81,6 +84,9 @@ export function readNativeDeviceInfo(): NativeDeviceInfo | null {
       isMetered: Boolean(parsed.isMetered),
       sdkInt: Number(parsed.sdkInt) || 34,
       supportsPiP: Boolean(parsed.supportsPiP),
+      density: typeof parsed.density === 'number' ? parsed.density : undefined,
+      physicalWidth: typeof parsed.physicalWidth === 'number' ? parsed.physicalWidth : undefined,
+      physicalHeight: typeof parsed.physicalHeight === 'number' ? parsed.physicalHeight : undefined,
     };
   } catch {
     return null;
@@ -263,8 +269,15 @@ export function computeAdaptiveLayoutState(): AdaptiveLayoutState {
   };
 }
 
+const DEFAULT_VIEWPORT_CONTENT = 'width=device-width, initial-scale=1.0, viewport-fit=cover';
+const TV_OVERVIEW_VIEWPORT_CONTENT = 'width=1440, viewport-fit=cover';
+const TV_TARGET_WIDTH = 1440;
+const TV_TARGET_HEIGHT = 810;
+
 /**
- * Applies native WindowInsets (dp) and Low-RAM CSS class onto document root cleanly.
+ * Applies native WindowInsets (dp), Low-RAM class, and Fire TV / Firestick-only
+ * 100% full-menu zoom-out scaling onto the document root cleanly.
+ * Mobile, foldable, tablet, and desktop layouts remain 100% unmodified.
  */
 export function applyRootEnvironmentFlags(state: AdaptiveLayoutState): void {
   if (typeof document === 'undefined') return;
@@ -273,6 +286,25 @@ export function applyRootEnvironmentFlags(state: AdaptiveLayoutState): void {
   root.classList.toggle('tv-mode', state.isTvMode);
   root.dataset.windowClass = state.widthClass;
   root.dataset.posture = state.posture;
+
+  const viewportMeta = document.querySelector<HTMLMetaElement>('meta[name="viewport"]');
+  if (state.isTvMode) {
+    if (viewportMeta && viewportMeta.getAttribute('content') !== TV_OVERVIEW_VIEWPORT_CONTENT) {
+      viewportMeta.setAttribute('content', TV_OVERVIEW_VIEWPORT_CONTENT);
+    }
+    // Firestick / Android TV only: calibrate root rem scale against 1440x810 overview so
+    // even 960x540 Fire OS WebViews display 100% of the menu & home rows without clipping.
+    const ratio = Math.min(state.width / TV_TARGET_WIDTH, state.height / TV_TARGET_HEIGHT);
+    const tvFontSizePx = Math.max(9.5, Math.min(13.5, ratio * 13.5));
+    root.style.fontSize = `${tvFontSizePx.toFixed(2)}px`;
+    root.style.setProperty('--tv-ui-scale', (tvFontSizePx / 16).toFixed(3));
+  } else {
+    if (viewportMeta && viewportMeta.getAttribute('content') === TV_OVERVIEW_VIEWPORT_CONTENT) {
+      viewportMeta.setAttribute('content', DEFAULT_VIEWPORT_CONTENT);
+    }
+    root.style.fontSize = '';
+    root.style.removeProperty('--tv-ui-scale');
+  }
 
   if (state.insets.top > 0 || state.insets.bottom > 0 || state.insets.left > 0 || state.insets.right > 0) {
     root.style.setProperty('--native-inset-top', `${state.insets.top}px`);

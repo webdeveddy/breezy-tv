@@ -151,6 +151,7 @@ export function PlayerOverlay({
   const hlsRef = useRef<Hls | null>(null);
   const osdTimerRef = useRef<number | null>(null);
   const retryTimerRef = useRef<number | null>(null);
+  const connectWatchdogRef = useRef<number | null>(null);
   const seekBadgeTimerRef = useRef<number | null>(null);
   const unlockHintTimerRef = useRef<number | null>(null);
   const doubleTapTimerRef = useRef<number | null>(null);
@@ -396,6 +397,10 @@ export function PlayerOverlay({
       window.clearTimeout(retryTimerRef.current);
       retryTimerRef.current = null;
     }
+    if (connectWatchdogRef.current) {
+      window.clearTimeout(connectWatchdogRef.current);
+      connectWatchdogRef.current = null;
+    }
     if (hlsRef.current) {
       try {
         hlsRef.current.stopLoad();
@@ -513,8 +518,20 @@ export function PlayerOverlay({
         });
     };
 
+    const clearWatchdog = () => {
+      if (connectWatchdogRef.current) {
+        window.clearTimeout(connectWatchdogRef.current);
+        connectWatchdogRef.current = null;
+      }
+    };
+
     const triggerFailoverOrError = (reason: string) => {
       if (cancelled) return;
+      clearWatchdog();
+      if (retryTimerRef.current) {
+        window.clearTimeout(retryTimerRef.current);
+        retryTimerRef.current = null;
+      }
       if (session.isLive && currentSource?.url) {
         onStreamDead?.(currentSource.url, session.title);
       }
@@ -531,23 +548,13 @@ export function PlayerOverlay({
       }
     };
 
-    const scheduleNetworkRetry = (hlsInstance: Hls, reason: string) => {
-      const attempt = retryAttemptRef.current;
-      if (attempt < 3) {
-        const delayMs = 1000 * Math.pow(2, attempt); // 1s, 2s, 4s exponential backoff
-        retryAttemptRef.current = attempt + 1;
-        setStatusNote(`Connection hiccup. Retrying in ${delayMs / 1000}s (${attempt + 1}/3)...`);
-        retryTimerRef.current = window.setTimeout(() => {
-          if (!cancelled) hlsInstance.startLoad();
-        }, delayMs);
-      } else {
-        triggerFailoverOrError(reason);
-      }
-    };
-
     if (currentSource.type === 'hls' && Hls.isSupported()) {
+      const isNativeApp =
+        Boolean(getNativeBridge()) ||
+        (typeof window !== 'undefined' &&
+          (window.location.protocol === 'capacitor:' || window.location.protocol === 'file:'));
       const canProxyInWeb =
-        !getNativeBridge()?.enterPiP &&
+        !isNativeApp &&
         !useCorsProxy &&
         (currentSource.url.startsWith('https://') || currentSource.url.startsWith('http://')) &&
         !/^https?:\/\/(localhost|127\.|10\.|192\.168\.|172\.(1[6-9]|2\d|3[0-1])\.|[^/]*\.local)/i.test(
@@ -558,9 +565,67 @@ export function PlayerOverlay({
         ? `/api/stream/proxy?url=${encodeURIComponent(currentSource.url)}`
         : currentSource.url;
 
+      const scheduleNetworkRetry = (
+        hlsInstance: Hls,
+        reason: string,
+        opts: { reloadManifest?: boolean; httpStatus?: number } = {}
+      ) => {
+        clearWatchdog();
+        if (retryTimerRef.current) {
+          window.clearTimeout(retryTimerRef.current);
+          retryTimerRef.current = null;
+        }
+
+        // Permanent 404/410 responses won't recover on retries — fail over fast after 1 quick check
+        const maxRetries =
+          opts.httpStatus === 404 || opts.httpStatus === 410 ? 1 : 3;
+        const attempt = retryAttemptRef.current;
+
+        if (attempt < maxRetries) {
+          const delayMs = 1000 * Math.pow(2, attempt); // 1s, 2s, 4s exponential backoff
+          retryAttemptRef.current = attempt + 1;
+          setStatusNote(
+            `Connection hiccup. Retrying in ${delayMs / 1000}s (${attempt + 1}/${maxRetries})...`
+          );
+          retryTimerRef.current = window.setTimeout(() => {
+            if (cancelled) return;
+            setStatusNote(`Reconnecting to stream (${attempt + 1}/${maxRetries})...`);
+            // CRITICAL: hls.startLoad() is a no-op if the manifest never parsed; must call loadSource()!
+            if (opts.reloadManifest || hlsInstance.levels.length === 0) {
+              hlsInstance.loadSource(resolvedStreamUrl);
+            } else {
+              hlsInstance.startLoad(-1);
+            }
+            armConnectWatchdog(hlsInstance);
+          }, delayMs);
+        } else {
+          triggerFailoverOrError(reason);
+        }
+      };
+
+      const armConnectWatchdog = (hlsInstance: Hls) => {
+        clearWatchdog();
+        connectWatchdogRef.current = window.setTimeout(() => {
+          if (cancelled) return;
+          if (canProxyInWeb) {
+            retryAttemptRef.current = 0;
+            setStatusNote('Direct connection timed out. Routing via built-in relay...');
+            setUseCorsProxy(true);
+            return;
+          }
+          scheduleNetworkRetry(
+            hlsInstance,
+            'This stream took too long to respond. Try Retry, another source, or Open in VLC.',
+            { reloadManifest: hlsInstance.levels.length === 0 }
+          );
+        }, 14_000);
+      };
+
       const hls = new Hls({
         enableWorker: true,
-        lowLatencyMode: Boolean(session.isLive),
+        lowLatencyMode: false,
+        liveSyncDurationCount: 3,
+        liveMaxLatencyDurationCount: 8,
         startLevel: -1,
         capLevelToPlayerSize: settings.autoResolution,
         maxBufferLength: layout.isLowRam
@@ -569,24 +634,26 @@ export function PlayerOverlay({
         maxMaxBufferLength: layout.isLowRam ? 24 : 45,
         backBufferLength: layout.isLowRam ? 8 : 15,
         maxBufferHole: 0.5,
-        manifestLoadingTimeOut: 8000,
-        manifestLoadingMaxRetry: canProxyInWeb ? 0 : 2,
-        levelLoadingTimeOut: 8000,
+        manifestLoadingTimeOut: 9000,
+        manifestLoadingMaxRetry: canProxyInWeb ? 0 : 1,
+        levelLoadingTimeOut: 9000,
+        levelLoadingMaxRetry: canProxyInWeb ? 0 : 1,
         fragLoadingTimeOut: 10000,
+        fragLoadingMaxRetry: 2,
         abrBandWidthFactor: adaptiveDecision.abrBandwidthFactor,
         abrEwmaFastLive: 3.0,
         abrEwmaSlowLive: 9.0,
       });
 
       hlsRef.current = hls;
+      armConnectWatchdog(hls);
       hls.loadSource(resolvedStreamUrl);
       hls.attachMedia(video);
 
       hls.on(Hls.Events.MANIFEST_PARSED, (_event, data) => {
         if (cancelled) return;
-        retryAttemptRef.current = 0;
         mediaRecoveryCountRef.current = 0;
-        setStatusNote(null);
+        setStatusNote('Buffering live stream...');
 
         if (data.levels && data.levels.length > 0) {
           const uniqueHeights = new Map<number, number>();
@@ -638,9 +705,14 @@ export function PlayerOverlay({
         attemptPlay();
       });
 
-      // Measure real-time internet throughput from live HLS segment downloads (throttled to every 3s)
+      // Only reset retry counters & clear connect watchdog once real media segments arrive
       hls.on(Hls.Events.FRAG_LOADED, (_event, data) => {
         if (cancelled) return;
+        clearWatchdog();
+        retryAttemptRef.current = 0;
+        mediaRecoveryCountRef.current = 0;
+        setStatusNote(null);
+
         const now = performance.now();
         if (now - lastBandwidthUpdateRef.current < 3000) return;
 
@@ -675,14 +747,22 @@ export function PlayerOverlay({
         if (cancelled || !data.fatal) return;
         if (data.type === Hls.ErrorTypes.NETWORK_ERROR) {
           if (canProxyInWeb) {
+            clearWatchdog();
             retryAttemptRef.current = 0;
             setStatusNote('Routing stream via built-in relay...');
             setUseCorsProxy(true);
             return;
           }
+          const isManifestErr =
+            data.details === Hls.ErrorDetails.MANIFEST_LOAD_ERROR ||
+            data.details === Hls.ErrorDetails.MANIFEST_LOAD_TIMEOUT ||
+            data.details === Hls.ErrorDetails.MANIFEST_PARSING_ERROR ||
+            data.details === Hls.ErrorDetails.MANIFEST_INCOMPATIBLE_CODECS_ERROR;
+          const httpStatus = data.response?.code;
           scheduleNetworkRetry(
             hls,
-            'We could not reach this video stream. Check your connection or switch to another source.'
+            'We could not reach this video stream. Check your connection or switch to another source.',
+            { reloadManifest: isManifestErr, httpStatus }
           );
         } else if (data.type === Hls.ErrorTypes.MEDIA_ERROR) {
           // Hardware decoder recovery -> software audio/codec fallback -> mirror failover

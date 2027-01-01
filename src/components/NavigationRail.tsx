@@ -49,29 +49,38 @@ export function NavigationRail({
 
   const effectiveActive: NavRoute = activeRoute === 'detail' ? 'series' : activeRoute;
   const isCompactRail = layout.widthClass === 'medium' && !pinned;
+  const isTv = layout.isTvMode;
 
   return (
     <aside
       aria-label="Primary Adaptive Navigation"
       data-tv-zone="rail"
-      className={`group z-30 flex shrink-0 flex-col justify-between self-stretch rounded-2xl border border-outline bg-surface-container-low/90 px-3 py-6 shadow-2xl backdrop-blur-xl transition-[width] duration-200 ease-[cubic-bezier(0.2,0,0,1)] ${
-        pinned
-          ? 'w-64'
-          : isCompactRail
-            ? 'w-20 focus-within:w-60'
-            : 'w-20 hover:w-64 focus-within:w-64'
+      className={`group z-30 flex shrink-0 flex-col justify-between rounded-2xl border border-outline bg-surface-container-low/90 shadow-2xl backdrop-blur-xl transition-[width] duration-200 ease-[cubic-bezier(0.2,0,0,1)] ${
+        isTv
+          ? `tv-rail sticky top-[2.5vh] max-h-[95vh] self-start overflow-y-auto px-2.5 py-3 ${
+              pinned ? 'w-52' : 'w-16 focus-within:w-52 hover:w-52'
+            }`
+          : `self-stretch px-3 py-6 ${
+              pinned
+                ? 'w-64'
+                : isCompactRail
+                  ? 'w-20 focus-within:w-60'
+                  : 'w-20 hover:w-64 focus-within:w-64'
+            }`
       }`}
     >
-      <div className="flex flex-col gap-6">
+      <div className={isTv ? 'flex flex-col gap-3' : 'flex flex-col gap-6'}>
         {/* Brand Lockup */}
         <button
           type="button"
           onClick={() => onNavigate('home')}
-          className="flex min-h-[48px] cursor-pointer items-center gap-3.5 overflow-hidden rounded-xl px-1 py-1 text-left focus:outline-none focus-visible:ring-[3px] focus-visible:ring-primary"
+          className={`flex cursor-pointer items-center overflow-hidden rounded-xl px-1 py-1 text-left focus:outline-none focus-visible:ring-[3px] focus-visible:ring-primary ${
+            isTv ? 'min-h-[2.5rem] gap-2.5' : 'min-h-[48px] gap-3.5'
+          }`}
         >
-          <BreezyBrandMark size="md" />
+          <BreezyBrandMark size={isTv ? 'sm' : 'md'} />
           <BreezyWordmark
-            size="md"
+            size={isTv ? 'sm' : 'md'}
             className={`transition-opacity duration-200 ${
               pinned
                 ? 'opacity-100'
@@ -81,7 +90,7 @@ export function NavigationRail({
         </button>
 
         {/* Primary Nav Items */}
-        <nav aria-label="Main sections" className="flex flex-col gap-2">
+        <nav aria-label="Main sections" className={isTv ? 'flex flex-col gap-1' : 'flex flex-col gap-2'}>
           {PRIMARY_ITEMS.map(({ id, label, icon: Icon }) => {
             const isActive = effectiveActive === id;
             return (
@@ -90,15 +99,23 @@ export function NavigationRail({
                 type="button"
                 aria-current={isActive ? 'page' : undefined}
                 onClick={() => onNavigate(id)}
-                className={`flex min-h-[48px] cursor-pointer items-center gap-4 overflow-hidden rounded-xl px-3.5 py-3 text-left transition-all duration-150 focus:outline-none focus-visible:ring-[3px] focus-visible:ring-primary ${
+                className={`flex cursor-pointer items-center overflow-hidden rounded-xl text-left transition-all duration-150 focus:outline-none focus-visible:ring-[3px] focus-visible:ring-primary ${
+                  isTv ? 'min-h-[2.5rem] gap-3 px-2.5 py-2' : 'min-h-[48px] gap-4 px-3.5 py-3'
+                } ${
                   isActive
                     ? 'bg-primary text-on-primary shadow-lg'
                     : 'text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface focus:bg-surface-container-high focus:text-on-surface'
                 }`}
               >
-                <Icon className="h-6 w-6 shrink-0" strokeWidth={isActive ? 2.4 : 2} aria-hidden="true" />
+                <Icon
+                  className={isTv ? 'h-5 w-5 shrink-0' : 'h-6 w-6 shrink-0'}
+                  strokeWidth={isActive ? 2.4 : 2}
+                  aria-hidden="true"
+                />
                 <span
-                  className={`font-body text-[18px] font-semibold whitespace-nowrap transition-opacity duration-200 ${
+                  className={`font-body font-semibold whitespace-nowrap transition-opacity duration-200 ${
+                    isTv ? 'text-[0.95rem]' : 'text-[18px]'
+                  } ${
                     pinned
                       ? 'opacity-100'
                       : 'opacity-0 group-hover:opacity-100 group-focus-within:opacity-100'
@@ -113,21 +130,25 @@ export function NavigationRail({
       </div>
 
       {/* Bottom Controls */}
-      <div className="flex flex-col gap-2 pt-6">
+      <div className={isTv ? 'mt-2 flex flex-col gap-1 border-t border-outline/60 pt-2.5' : 'flex flex-col gap-2 pt-6'}>
         <button
           type="button"
           onClick={onTogglePin}
           aria-pressed={pinned}
           aria-label={pinned ? 'Collapse navigation rail' : 'Keep navigation rail open'}
-          className="flex min-h-[48px] cursor-pointer items-center gap-4 overflow-hidden rounded-xl px-3.5 py-3 text-left text-on-surface-variant transition-colors duration-150 hover:bg-surface-container-high hover:text-on-surface focus:bg-surface-container-high focus:text-on-surface focus:outline-none focus-visible:ring-[3px] focus-visible:ring-primary"
+          className={`flex cursor-pointer items-center overflow-hidden rounded-xl text-left text-on-surface-variant transition-colors duration-150 hover:bg-surface-container-high hover:text-on-surface focus:bg-surface-container-high focus:text-on-surface focus:outline-none focus-visible:ring-[3px] focus-visible:ring-primary ${
+            isTv ? 'min-h-[2.4rem] gap-3 px-2.5 py-1.5' : 'min-h-[48px] gap-4 px-3.5 py-3'
+          }`}
         >
           {pinned ? (
-            <PanelLeftClose className="h-6 w-6 shrink-0 text-primary" aria-hidden="true" />
+            <PanelLeftClose className={isTv ? 'h-5 w-5 shrink-0 text-primary' : 'h-6 w-6 shrink-0 text-primary'} aria-hidden="true" />
           ) : (
-            <PanelLeftOpen className="h-6 w-6 shrink-0" aria-hidden="true" />
+            <PanelLeftOpen className={isTv ? 'h-5 w-5 shrink-0' : 'h-6 w-6 shrink-0'} aria-hidden="true" />
           )}
           <span
-            className={`font-body text-[17px] font-medium whitespace-nowrap transition-opacity duration-200 ${
+            className={`font-body font-medium whitespace-nowrap transition-opacity duration-200 ${
+              isTv ? 'text-[0.9rem]' : 'text-[17px]'
+            } ${
               pinned
                 ? 'opacity-100'
                 : 'opacity-0 group-hover:opacity-100 group-focus-within:opacity-100'
@@ -141,15 +162,19 @@ export function NavigationRail({
           type="button"
           aria-current={effectiveActive === 'settings' ? 'page' : undefined}
           onClick={() => onNavigate('settings')}
-          className={`flex min-h-[48px] cursor-pointer items-center gap-4 overflow-hidden rounded-xl px-3.5 py-3 text-left transition-all duration-150 focus:outline-none focus-visible:ring-[3px] focus-visible:ring-primary ${
+          className={`flex cursor-pointer items-center overflow-hidden rounded-xl text-left transition-all duration-150 focus:outline-none focus-visible:ring-[3px] focus-visible:ring-primary ${
+            isTv ? 'min-h-[2.4rem] gap-3 px-2.5 py-1.5' : 'min-h-[48px] gap-4 px-3.5 py-3'
+          } ${
             effectiveActive === 'settings'
               ? 'bg-primary text-on-primary shadow-lg'
               : 'text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface focus:bg-surface-container-high focus:text-on-surface'
           }`}
         >
-          <Settings className="h-6 w-6 shrink-0" aria-hidden="true" />
+          <Settings className={isTv ? 'h-5 w-5 shrink-0' : 'h-6 w-6 shrink-0'} aria-hidden="true" />
           <span
-            className={`font-body text-[18px] font-semibold whitespace-nowrap transition-opacity duration-200 ${
+            className={`font-body font-semibold whitespace-nowrap transition-opacity duration-200 ${
+              isTv ? 'text-[0.95rem]' : 'text-[18px]'
+            } ${
               pinned
                 ? 'opacity-100'
                 : 'opacity-0 group-hover:opacity-100 group-focus-within:opacity-100'

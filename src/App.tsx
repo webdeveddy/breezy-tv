@@ -128,9 +128,38 @@ function moveSpatialFocus(direction: 'ArrowUp' | 'ArrowDown' | 'ArrowLeft' | 'Ar
 
   const active = document.activeElement as HTMLElement | null;
   if (!active || !candidates.includes(active)) {
-    candidates[0].focus();
+    const preferred =
+      document.querySelector<HTMLElement>('[data-tv-zone="rail"] [aria-current="page"]') ??
+      candidates[0];
+    preferred.focus();
     return;
   }
+
+  const inRail = Boolean(active.closest('[data-tv-zone="rail"]'));
+  const railCandidates = candidates.filter((el) => Boolean(el.closest('[data-tv-zone="rail"]')));
+  const mainCandidates = candidates.filter((el) => !el.closest('[data-tv-zone="rail"]'));
+
+  // Inside the TV Navigation Rail: Up/Down moves cleanly down the vertical menu without jumping into main
+  if (inRail && (direction === 'ArrowUp' || direction === 'ArrowDown')) {
+    const idx = railCandidates.indexOf(active);
+    if (idx !== -1) {
+      const nextIdx = direction === 'ArrowDown' ? idx + 1 : idx - 1;
+      if (nextIdx >= 0 && nextIdx < railCandidates.length) {
+        const nextEl = railCandidates[nextIdx];
+        nextEl.focus();
+        nextEl.scrollIntoView({ behavior: 'smooth', block: 'nearest', inline: 'nearest' });
+      }
+      return;
+    }
+  }
+
+  // Pressing Right from the Navigation Rail always enters main content smoothly
+  const pool =
+    inRail && direction === 'ArrowRight' && mainCandidates.length > 0
+      ? mainCandidates
+      : !inRail && direction === 'ArrowLeft'
+        ? mainCandidates
+        : candidates;
 
   const from = active.getBoundingClientRect();
   const fromCx = from.left + from.width / 2;
@@ -139,7 +168,7 @@ function moveSpatialFocus(direction: 'ArrowUp' | 'ArrowDown' | 'ArrowLeft' | 'Ar
   let bestEl: HTMLElement | null = null;
   let bestScore = Number.POSITIVE_INFINITY;
 
-  for (const el of candidates) {
+  for (const el of pool) {
     if (el === active) continue;
     const rect = el.getBoundingClientRect();
     const cx = rect.left + rect.width / 2;
@@ -173,6 +202,20 @@ function moveSpatialFocus(direction: 'ArrowUp' | 'ArrowDown' | 'ArrowLeft' | 'Ar
       bestScore = score;
       bestEl = el;
     }
+  }
+
+  // If pressing Left from the leftmost item in main content, cleanly return focus to the active rail item
+  if (!bestEl && !inRail && direction === 'ArrowLeft' && railCandidates.length > 0) {
+    bestEl =
+      railCandidates.find((el) => el.getAttribute('aria-current') === 'page') ??
+      railCandidates.reduce((closest, el) => {
+        const cRect = closest.getBoundingClientRect();
+        const eRect = el.getBoundingClientRect();
+        return Math.abs(eRect.top + eRect.height / 2 - fromCy) <
+          Math.abs(cRect.top + cRect.height / 2 - fromCy)
+          ? el
+          : closest;
+      }, railCandidates[0]);
   }
 
   if (bestEl) {
@@ -850,19 +893,31 @@ export default function App() {
       {showSplash && (
         <SplashScreen
           ready={liveChannels.length > 0}
-          onDismiss={() => setShowSplash(false)}
+          onDismiss={() => {
+            setShowSplash(false);
+            if (layout.isTvMode) {
+              requestAnimationFrame(() => {
+                const activeNav = document.querySelector<HTMLElement>(
+                  '[data-tv-zone="rail"] [aria-current="page"]'
+                );
+                activeNav?.focus();
+              });
+            }
+          }}
         />
       )}
 
       <div className="ambient-bleed pointer-events-none absolute inset-0" />
 
-      {/* Universal Adaptive Shell: 5% TV Overscan when isTvMode, Edge-to-Edge Window-Class layout on Mobile/Foldables/Tablets */}
+      {/* Universal Adaptive Shell: Proportional TV Overscan when isTvMode, Edge-to-Edge Window-Class layout on Mobile/Foldables/Tablets */}
       <div
         className={`relative z-10 flex min-h-screen ${
           layout.useBottomNav
             ? 'flex-col gap-5 px-4 pt-3 pb-28'
-            : layout.isTvMode && settings.overscanSafe
-              ? 'flex-row gap-10 px-16 py-10 xl:px-24 xl:py-[54px]'
+            : layout.isTvMode
+              ? settings.overscanSafe
+                ? 'flex-row gap-5 px-[3vw] py-[2.5vh]'
+                : 'flex-row gap-4 px-4 py-3'
               : 'flex-row gap-6 px-5 py-5 md:gap-8 md:px-7 md:py-6'
         }`}
       >
