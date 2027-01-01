@@ -23,6 +23,8 @@ import android.net.ConnectivityManager;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
 import android.provider.Settings;
 import android.speech.RecognitionListener;
 import android.speech.RecognizerIntent;
@@ -34,6 +36,7 @@ import android.view.View;
 import android.view.Window;
 import android.view.WindowManager;
 import android.webkit.JavascriptInterface;
+import android.webkit.PermissionRequest;
 import android.webkit.WebResourceRequest;
 import android.webkit.WebResourceResponse;
 import android.webkit.WebSettings;
@@ -96,6 +99,11 @@ public class MainActivity extends BridgeActivity {
     private volatile boolean isActivityInForeground = false;
     private volatile boolean isPlaybackActive = false;
     private SpeechRecognizer inAppSpeechRecognizer = null;
+    private final Handler voiceHandler = new Handler(Looper.getMainLooper());
+    private Runnable pendingVoiceStartRunnable = null;
+    private long inAppVoiceStartedAtMs = 0L;
+    private int inAppVoiceRetryCount = 0;
+    private String lastPartialVoiceText = "";
     private boolean pendingVoiceStartAfterPermission = false;
     private boolean receiversRegistered = false;
     private boolean tvWebViewConfigured = false;
@@ -556,6 +564,27 @@ public class MainActivity extends BridgeActivity {
             }
             return darkPosterBitmap;
         }
+
+        @Override
+        public void onPermissionRequest(PermissionRequest request) {
+            if (request == null) return;
+            String[] resources = request.getResources();
+            if (resources != null) {
+                for (String res : resources) {
+                    if (
+                        PermissionRequest.RESOURCE_AUDIO_CAPTURE.equals(res) &&
+                        ContextCompat.checkSelfPermission(
+                            MainActivity.this,
+                            Manifest.permission.RECORD_AUDIO
+                        ) == PackageManager.PERMISSION_GRANTED
+                    ) {
+                        request.grant(new String[] { PermissionRequest.RESOURCE_AUDIO_CAPTURE });
+                        return;
+                    }
+                }
+            }
+            super.onPermissionRequest(request);
+        }
     }
 
     /**
@@ -870,7 +899,19 @@ public class MainActivity extends BridgeActivity {
 
     private void startInAppSpeechRecognizerNow() {
         if (!isActivityInForeground) return;
+        boolean hadActive = inAppSpeechRecognizer != null;
         stopInAppSpeechRecognizer();
+        inAppVoiceRetryCount = 0;
+        lastPartialVoiceText = "";
+
+        long startDelayMs = hadActive ? 180L : 60L;
+        pendingVoiceStartRunnable = () -> startInAppSpeechRecognizerInternal();
+        voiceHandler.postDelayed(pendingVoiceStartRunnable, startDelayMs);
+    }
+
+    private void startInAppSpeechRecognizerInternal() {
+        pendingVoiceStartRunnable = null;
+        if (!isActivityInForeground) return;
 
         // Primary path: in-app SpeechRecognizer captures microphone audio inside Breezy TV
         // with live partial transcripts and zero external Fire OS overlay.
@@ -878,11 +919,13 @@ public class MainActivity extends BridgeActivity {
             try {
                 SpeechRecognizer recognizer = SpeechRecognizer.createSpeechRecognizer(this);
                 inAppSpeechRecognizer = recognizer;
+                inAppVoiceStartedAtMs = System.currentTimeMillis();
                 recognizer.setRecognitionListener(
                     new RecognitionListener() {
                         @Override
                         public void onReadyForSpeech(Bundle params) {
-                            // Modal already displays active listening state
+                            if (inAppSpeechRecognizer != recognizer || !isActivityInForeground) return;
+                            dispatchVoiceReadyToWeb();
                         }
 
                         @Override
@@ -908,8 +951,40 @@ public class MainActivity extends BridgeActivity {
                         @Override
                         public void onError(int error) {
                             if (inAppSpeechRecognizer != recognizer) return;
+                            long elapsedMs = System.currentTimeMillis() - inAppVoiceStartedAtMs;
+                            String capturedPartial = lastPartialVoiceText;
                             stopInAppSpeechRecognizer();
                             if (!isActivityInForeground) return;
+
+                            if (capturedPartial != null && !capturedPartial.trim().isEmpty()) {
+                                dispatchVoiceResultToWeb(capturedPartial.trim(), false);
+                                return;
+                            }
+
+                            // Retry once automatically when RecognitionService is still releasing from a prior call
+                            if (
+                                (error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY ||
+                                    error == SpeechRecognizer.ERROR_CLIENT ||
+                                    (error == SpeechRecognizer.ERROR_AUDIO && elapsedMs < 1500L)) &&
+                                inAppVoiceRetryCount < 1
+                            ) {
+                                inAppVoiceRetryCount++;
+                                pendingVoiceStartRunnable = () -> startInAppSpeechRecognizerInternal();
+                                voiceHandler.postDelayed(pendingVoiceStartRunnable, 300L);
+                                return;
+                            }
+
+                            // If Fire OS stub SpeechRecognizer fails immediately, try standard on-device RecognizerIntent
+                            if (
+                                elapsedMs < 1500L &&
+                                error != SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS &&
+                                error != SpeechRecognizer.ERROR_NO_MATCH &&
+                                error != SpeechRecognizer.ERROR_SPEECH_TIMEOUT &&
+                                launchRecognizerIntentFallback()
+                            ) {
+                                return;
+                            }
+
                             if (error == SpeechRecognizer.ERROR_CLIENT) return;
                             String msg;
                             if (
@@ -923,24 +998,31 @@ public class MainActivity extends BridgeActivity {
                                     "Microphone permission is required for in-app voice search. Allow it in Fire TV Settings → Applications → Breezy TV.";
                             } else {
                                 msg =
-                                    "In-app voice listening paused. Press Listen Again or pick a quick search below.";
+                                    "In-app voice listening stopped. Press Listen Again or pick a quick search below.";
                             }
                             dispatchVoiceErrorToWeb(msg);
                         }
 
                         @Override
                         public void onResults(Bundle results) {
+                            String fallbackPartial = lastPartialVoiceText;
                             stopInAppSpeechRecognizer();
-                            if (!isActivityInForeground || results == null) return;
-                            ArrayList<String> matches = results.getStringArrayList(
-                                SpeechRecognizer.RESULTS_RECOGNITION
-                            );
-                            if (matches != null && !matches.isEmpty() && matches.get(0) != null) {
-                                String spoken = matches.get(0).trim();
-                                if (!spoken.isEmpty()) {
-                                    dispatchVoiceResultToWeb(spoken, false);
-                                    return;
+                            if (!isActivityInForeground) return;
+                            if (results != null) {
+                                ArrayList<String> matches = results.getStringArrayList(
+                                    SpeechRecognizer.RESULTS_RECOGNITION
+                                );
+                                if (matches != null && !matches.isEmpty() && matches.get(0) != null) {
+                                    String spoken = matches.get(0).trim();
+                                    if (!spoken.isEmpty()) {
+                                        dispatchVoiceResultToWeb(spoken, false);
+                                        return;
+                                    }
                                 }
+                            }
+                            if (fallbackPartial != null && !fallbackPartial.trim().isEmpty()) {
+                                dispatchVoiceResultToWeb(fallbackPartial.trim(), false);
+                                return;
                             }
                             dispatchVoiceErrorToWeb(
                                 "No speech recognized. Press Listen Again or pick a quick search below."
@@ -956,6 +1038,7 @@ public class MainActivity extends BridgeActivity {
                             if (partial != null && !partial.isEmpty() && partial.get(0) != null) {
                                 String text = partial.get(0).trim();
                                 if (!text.isEmpty()) {
+                                    lastPartialVoiceText = text;
                                     dispatchVoiceInterimToWeb(text);
                                 }
                             }
@@ -977,6 +1060,12 @@ public class MainActivity extends BridgeActivity {
                 intent.putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true);
                 intent.putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 3);
                 intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE, Locale.getDefault().toLanguageTag());
+                intent.putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 6000L);
+                intent.putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 2200L);
+                intent.putExtra(
+                    RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS,
+                    1600L
+                );
                 recognizer.startListening(intent);
                 return;
             } catch (Exception ignored) {
@@ -984,9 +1073,16 @@ public class MainActivity extends BridgeActivity {
             }
         }
 
-        // Secondary fallback if Fire OS build does not expose RecognitionService:
-        // Only invoke ACTION_RECOGNIZE_SPEECH if an on-device voice recognizer exists,
-        // returning the transcript strictly back to Breezy TV's in-app search results.
+        if (launchRecognizerIntentFallback()) {
+            return;
+        }
+
+        dispatchVoiceErrorToWeb(
+            "On-device voice recognizer is unavailable on this Fire OS build. Pick a quick search below or press Back to type."
+        );
+    }
+
+    private boolean launchRecognizerIntentFallback() {
         try {
             Intent intent = new Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH);
             intent.putExtra(
@@ -1000,20 +1096,31 @@ public class MainActivity extends BridgeActivity {
             );
             if (getPackageManager().resolveActivity(intent, 0) != null) {
                 startActivityForResult(intent, VOICE_SEARCH_REQUEST_CODE);
-                return;
+                return true;
             }
         } catch (Exception ignored) {
             // Fall through to clean in-app prompt
         }
+        return false;
+    }
 
-        dispatchVoiceErrorToWeb(
-            "On-device voice recognizer is unavailable on this Fire OS build. Pick a quick search below or press Back to type."
-        );
+    private void dispatchVoiceReadyToWeb() {
+        if (this.bridge == null) return;
+        WebView webView = this.bridge.getWebView();
+        if (webView == null) return;
+        String js =
+            "window.dispatchEvent(new CustomEvent('breezy-voice-result', { detail: { ready: true } }));";
+        webView.post(() -> webView.evaluateJavascript(js, null));
     }
 
     private void stopInAppSpeechRecognizer() {
+        if (pendingVoiceStartRunnable != null) {
+            voiceHandler.removeCallbacks(pendingVoiceStartRunnable);
+            pendingVoiceStartRunnable = null;
+        }
         SpeechRecognizer active = inAppSpeechRecognizer;
         inAppSpeechRecognizer = null;
+        lastPartialVoiceText = "";
         if (active != null) {
             try {
                 active.cancel();

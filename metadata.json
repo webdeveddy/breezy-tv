@@ -1,5 +1,5 @@
 {
   "name": "Breezy TV",
   "description": "Fast, zero-clutter Live TV & media player built for Fire TV and Android. Stream Live TV, FAST channels, and your own playlists effortlessly.",
-  "requestFramePermissions": []
+  "requestFramePermissions": ["microphone"]
 }
