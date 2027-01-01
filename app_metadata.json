@@ -1,0 +1,38 @@
+{
+  "appName": "Breezy TV",
+  "packageId": "tv.breezy.app",
+  "version": "4.2.0",
+  "versionCode": 40200,
+  "buildDate": "2027-01-01",
+  "repository": "webdeveddy/breezy-tv",
+  "license": "100% Free & Open Source (MIT)",
+  "tagline": "Fast, zero-clutter Live TV & media player built for Fire TV and Android.",
+  "shortDescription": "Stream Live TV, FAST channels, and your own playlists effortlessly. Designed from the ground up for 10-foot Fire TV navigation with instant playback, smart categories, and zero setup required.",
+  "fullDescription": "Breezy TV is a lightweight, 100% free and open-source Live TV and media player engineered from the ground up for Amazon Fire TV Stick, Android TV, tablets, foldables, and mobile phones. Launch and watch verified FAST networks and Free-to-Air broadcasters right away with zero setup, or bring your own M3U Plus, Xtream Codes, Stalker/MAG portals, and local HDHomeRun tuners. Every Firestick remote button is natively mapped for smooth row-first 10-foot navigation, an In-Player Live TV Guide lets you browse schedules without interrupting playback, automatic sleep timers shut down streams cleanly, and strict 25 MB image caching keeps 8GB/16GB Firesticks fast.",
+  "features": [
+    {
+      "title": "Zero-Setup Live TV & FAST Networks",
+      "detail": "Pre-loaded with verified, daily auto-updated FAST playlists (Pluto TV, Plex, Samsung TV Plus, Roku, Tubi) and official Free-to-Air broadcasters with compressed XMLTV EPG."
+    },
+    {
+      "title": "Multi-Protocol Add Server Wizard",
+      "detail": "Connect custom M3U Plus URLs, Xtream Codes API accounts, Stalker/MAG portals, and local HDHomeRun tuners with pre-commit live link verification."
+    },
+    {
+      "title": "Built for Firestick 10-Foot Navigation",
+      "detail": "Full native Fire TV remote remapping (D-Pad, Select, Back, Menu, Guide, Play/Pause, Rewind/FF channel surf, CH+/CH-, and Alexa Voice Search) with high-visibility Gold focus highlights."
+    },
+    {
+      "title": "In-Player Live TV Guide & Full-Screen Fit",
+      "detail": "Pull up the Live TV Guide while watching without stopping your stream, with automatic full-screen fit across TVs, tablets, foldables, and phones."
+    },
+    {
+      "title": "Smart 2-Tier Categories & Sleep Timer",
+      "detail": "Organizes channels into 10 clean main categories with auto-hiding sub-category filters, plus built-in 30/60/90/120/180-minute sleep timers."
+    },
+    {
+      "title": "Firestick-Lean Storage & Manual GitHub Updater",
+      "detail": "Strict 25 MB channel logo LRU cache, 2-hour EPG auto-purge, R8-shrunk APK builds, and a manual-only GitHub Atomic Updater with SHA-256 verification and rollback."
+    }
+  ]
+}

@@ -326,8 +326,9 @@ export async function probeConnectionSpeed(): Promise<NetworkSpeedProfile> {
 }
 
 /**
- * Automatically selects the ideal aspect ratio fit ('fit' vs 'fill') by comparing
- * the incoming video stream's natural aspect ratio against the watching device's viewport.
+ * Always defaults Auto mode to full uncropped 'fit' so 100% of the video frame
+ * is zoomed out cleanly to fit the entire screen on every device (Fire TV, mobile, tablet, desktop).
+ * Users can still manually cycle to Fill, Zoom, 16:9, or Stretch in the player controls.
  */
 export function computeAutoAspectMode(
   videoWidth: number,
@@ -335,32 +336,12 @@ export function computeAutoAspectMode(
   display: DeviceDisplayProfile
 ): { mode: AutoAspectResolution; reason: string } {
   if (!videoWidth || !videoHeight || videoWidth <= 0 || videoHeight <= 0) {
-    return { mode: 'fit', reason: `${display.aspectLabel} native fit` };
+    return { mode: 'fit', reason: `${display.aspectLabel} full-frame fit` };
   }
 
   const videoRatio = videoWidth / videoHeight;
-  const screenRatio = display.aspectRatio;
   const videoLabel = formatAspectRatioLabel(videoRatio);
-
-  // Portrait mobile / vertical tablet: always keep full widescreen frame uncropped
-  if (screenRatio < 1) {
-    return { mode: 'fit', reason: `Fit ${videoLabel} on portrait screen` };
-  }
-
-  const relativeDiff = Math.abs(screenRatio - videoRatio) / Math.max(screenRatio, videoRatio);
-
-  // Exact or near-exact match (<= 5% diff, e.g., 16:9 stream on 16:9 Fire TV)
-  if (relativeDiff <= 0.05) {
-    return { mode: 'fit', reason: `Exact ${videoLabel} match` };
-  }
-
-  // Subtle mismatch (5% to 15%, e.g., 16:9 video on 16:10 or 18.5:9 screen): gently fill to eliminate thin bars without clipping faces/UI
-  if (relativeDiff <= 0.15) {
-    return { mode: 'fill', reason: `Fill ${display.aspectLabel} screen` };
-  }
-
-  // Large mismatch (> 15%, e.g., 4:3 classic TV or 21:9 cinema on 16:9 TV): preserve original framing
-  return { mode: 'fit', reason: `Preserve ${videoLabel} framing` };
+  return { mode: 'fit', reason: `Full ${videoLabel} fit on ${display.aspectLabel}` };
 }
 
 /**
@@ -423,22 +404,40 @@ export function computeAdaptiveStreamDecision(params: {
   };
 }
 
+function isCodecPlayableInMse(videoCodec?: string): boolean {
+  if (!videoCodec || !videoCodec.trim()) return true;
+  const clean = videoCodec.trim();
+  if (typeof window !== 'undefined' && typeof window.MediaSource?.isTypeSupported === 'function') {
+    return (
+      window.MediaSource.isTypeSupported(`video/mp4; codecs="${clean}"`) ||
+      window.MediaSource.isTypeSupported(`video/mp2t; codecs="${clean}"`)
+    );
+  }
+  return /^avc/i.test(clean);
+}
+
 /**
- * Finds the highest HLS level index whose height does not exceed targetMaxHeight.
+ * Finds the highest playable HLS level index whose height does not exceed targetMaxHeight.
+ * Skips unsupported codecs (e.g. HEVC on WebView) when compatible H.264 levels exist.
  * Returns -1 (no cap) if levels are unavailable or all levels exceed the cap (picks lowest).
  */
 export function findHlsAutoLevelCap(
-  levels: ReadonlyArray<{ height?: number; bitrate?: number }>,
+  levels: ReadonlyArray<{ height?: number; bitrate?: number; videoCodec?: string }>,
   targetMaxHeight: number
 ): number {
   if (!levels || levels.length === 0) return -1;
 
+  const hasAnyPlayable = levels.some((l) => isCodecPlayableInMse(l.videoCodec));
+
   let bestIdx = -1;
   let bestHeight = -1;
-  let lowestIdx = 0;
+  let lowestIdx = -1;
   let lowestHeight = Number.POSITIVE_INFINITY;
 
   for (let i = 0; i < levels.length; i++) {
+    if (hasAnyPlayable && !isCodecPlayableInMse(levels[i].videoCodec)) {
+      continue;
+    }
     const h = levels[i].height || Math.round((levels[i].bitrate || 0) / 4000);
     if (h > 0 && h < lowestHeight) {
       lowestHeight = h;
@@ -451,5 +450,6 @@ export function findHlsAutoLevelCap(
   }
 
   if (bestIdx !== -1) return bestIdx;
-  return lowestHeight < Number.POSITIVE_INFINITY ? lowestIdx : -1;
+  if (lowestIdx !== -1) return lowestIdx;
+  return -1;
 }

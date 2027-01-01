@@ -10,6 +10,9 @@
   --color-primary: #00d4ff;
   --color-on-primary: #001f27;
   --color-accent-teal: #00ffb2;
+  --color-focus: #ffb800;
+  --color-focus-bright: #ffd54f;
+  --color-on-focus: #141000;
   --color-secondary: #1e2430;
   --color-on-secondary: #ffffff;
   --color-outline: #2e3545;
@@ -30,13 +33,49 @@
     background-color: #0b0d12;
     color: #ffffff;
   }
+
+  video {
+    background-color: #000000;
+  }
+}
+
+/* Unmistakable High-Contrast Gold Focus Highlight (#FFB800) distinct from Cyan (#00D4FF) brand/active accents */
+:where(button, a[href], input, select, textarea, [role="slider"], [tabindex="0"]):focus-visible,
+html.keyboard-nav :where(button, a[href], input, select, textarea, [role="slider"], [tabindex="0"]):focus,
+html.tv-mode :where(button, a[href], input, select, textarea, [role="slider"], [tabindex="0"]):focus {
+  outline: 3.5px solid #ffb800 !important;
+  outline-offset: 3px !important;
+  border-color: #ffb800 !important;
+  box-shadow:
+    0 0 0 2px #0b0d12,
+    0 0 0 6px rgba(255, 184, 0, 0.34),
+    0 12px 30px rgba(255, 184, 0, 0.28) !important;
+  position: relative;
+  z-index: 20;
+}
+
+/* Subtle gold tint on focused Navigation Rail items & cards so selection pops from 10 feet away */
+html.keyboard-nav [data-tv-zone="rail"] button:focus,
+html.tv-mode [data-tv-zone="rail"] button:focus,
+[data-tv-zone="rail"] button:focus-visible {
+  background-color: #ffb800 !important;
+  color: #141000 !important;
+  outline: 3px solid #fff3c4 !important;
+  outline-offset: 2px !important;
+  box-shadow: 0 0 24px rgba(255, 184, 0, 0.55) !important;
+}
+
+html.keyboard-nav [data-tv-zone="rail"] button:focus svg,
+html.tv-mode [data-tv-zone="rail"] button:focus svg,
+[data-tv-zone="rail"] button:focus-visible svg {
+  color: #141000 !important;
 }
 
 .tv-focus-card {
   will-change: transform;
   box-shadow:
-    0 20px 50px rgba(0, 0, 0, 0.85),
-    0 0 28px rgba(0, 212, 255, 0.38);
+    0 16px 38px rgba(0, 0, 0, 0.75),
+    0 0 20px rgba(0, 212, 255, 0.28);
 }
 
 .hero-vignette-left {
@@ -96,7 +135,7 @@
 }
 
 .low-ram-mode .tv-focus-card {
-  box-shadow: 0 0 0 3px #00d4ff !important;
+  box-shadow: 0 0 0 2px #00d4ff !important;
 }
 
 .low-ram-mode .ambient-bleed {
@@ -126,29 +165,26 @@ html.tv-mode .tv-logo-img {
 }
 
 html.tv-mode .tv-focus-card {
-  box-shadow: 0 0 0 3px #00d4ff !important;
+  box-shadow: 0 0 0 2px #00d4ff !important;
 }
 
-/* Skip off-screen layout & paint work while scrolling long channel grids & EPG lists on Firestick */
-html.tv-mode .tv-card {
-  content-visibility: auto;
-  contain-intrinsic-size: auto 190px;
-}
-
-html.tv-mode .tv-row {
-  content-visibility: auto;
-  contain-intrinsic-size: auto 96px;
+/* Keep crisp flat gold ring on low-RAM/Firestick GPUs without expensive multi-pass shadows */
+html.tv-mode :where(button, a[href], input, select, textarea, [role="slider"], [tabindex="0"]):focus,
+.low-ram-mode :where(button, a[href], input, select, textarea, [role="slider"], [tabindex="0"]):focus-visible {
+  outline: 4px solid #ffb800 !important;
+  outline-offset: 2px !important;
+  border-color: #ffb800 !important;
+  box-shadow: 0 0 0 2px #0b0d12, 0 0 0 6px rgba(255, 184, 0, 0.35) !important;
 }
 
 html.tv-mode button,
 html.tv-mode a,
 html.tv-mode input {
-  scroll-margin-block: 3rem;
+  scroll-margin-block: 4.5rem;
 }
 
 html.tv-mode .tv-rail {
   scrollbar-width: none;
-  contain: layout style;
 }
 
 html.tv-mode .tv-rail::-webkit-scrollbar {

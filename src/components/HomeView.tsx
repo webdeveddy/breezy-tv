@@ -183,8 +183,8 @@ export function HomeView({
         <div
           className={`flex flex-col justify-between ${
             isTv
-              ? 'col-span-7 gap-3.5 p-5'
-              : 'gap-5 p-6 sm:p-8 lg:col-span-7 lg:p-10'
+              ? 'col-span-7 min-h-[15.5rem] gap-3.5 p-5'
+              : 'gap-5 p-6 sm:p-8 lg:col-span-7 lg:min-h-[300px] lg:p-10'
           }`}
         >
           <div className="flex flex-col gap-3">
@@ -204,7 +204,7 @@ export function HomeView({
             </div>
 
             <h1
-              className={`font-display font-bold leading-[1.08] tracking-[-0.02em] text-on-surface text-balance ${
+              className={`line-clamp-2 font-display font-bold leading-[1.08] tracking-[-0.02em] text-on-surface text-balance ${
                 isTv
                   ? 'text-[2.1rem]'
                   : 'text-[28px] sm:text-[38px] lg:text-[46px]'
@@ -215,7 +215,7 @@ export function HomeView({
 
             <p
               className={`max-w-2xl font-body leading-relaxed text-on-surface-variant text-pretty ${
-                isTv ? 'line-clamp-2 text-[0.95rem]' : 'line-clamp-3 text-base sm:text-lg'
+                isTv ? 'line-clamp-2 min-h-[2.9rem] text-[0.95rem]' : 'line-clamp-2 min-h-[3.2rem] text-base sm:text-lg'
               }`}
             >
               {heroChannel.description}
@@ -223,19 +223,21 @@ export function HomeView({
           </div>
 
           <div className="flex flex-col gap-3">
-            {heroChannel.hasEpg && heroChannel.progress > 0 && (
-              <div className="flex items-center gap-3">
-                <div className="h-1.5 flex-1 overflow-hidden rounded-full bg-surface-container-high">
-                  <div
-                    className="h-full rounded-full bg-primary transition-[width] duration-200"
-                    style={{ width: `${heroChannel.progress}%` }}
-                  />
-                </div>
-                <span className="font-label text-xs font-semibold text-primary tabular-nums">
-                  {heroChannel.timeLeft}
-                </span>
-              </div>
-            )}
+            <div className="flex min-h-[1.25rem] items-center gap-3">
+              {heroChannel.hasEpg && heroChannel.progress > 0 && (
+                <>
+                  <div className="h-1.5 flex-1 overflow-hidden rounded-full bg-surface-container-high">
+                    <div
+                      className="h-full rounded-full bg-primary transition-[width] duration-200"
+                      style={{ width: `${heroChannel.progress}%` }}
+                    />
+                  </div>
+                  <span className="font-label text-xs font-semibold text-primary tabular-nums">
+                    {heroChannel.timeLeft}
+                  </span>
+                </>
+              )}
+            </div>
 
             <div className="flex flex-wrap items-center gap-2.5">
               <button
@@ -397,11 +399,11 @@ export function HomeView({
               onFocus={() => handlePreviewChannel(ch.id)}
               onMouseEnter={() => handlePreviewChannel(ch.id)}
               onClick={() => onWatchLive(ch)}
-              className={`tv-card group flex cursor-pointer flex-col overflow-hidden rounded-2xl bg-surface-container text-left transition-transform duration-150 focus:scale-[1.03] focus:outline-none focus-visible:ring-[3px] focus-visible:ring-primary ${
+              className={`tv-card group flex cursor-pointer flex-col overflow-hidden rounded-2xl bg-surface-container text-left transition-transform duration-150 focus:scale-[1.03] focus:outline-none ${
                 compactScroll ? 'w-[248px] shrink-0' : 'h-full'
               } ${
                 idx === 0 && ch.id === heroChannel.id
-                  ? 'ring-2 ring-primary'
+                  ? 'border border-primary/70'
                   : 'border border-outline hover:scale-[1.03] hover:border-primary'
               }`}
             >

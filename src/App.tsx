@@ -52,6 +52,12 @@ import {
   parseVoiceCommand,
   type FireRemoteAction,
 } from './services/fireTvRemote';
+import {
+  findLogicalDefaultTarget,
+  installFocusInputModeTracking,
+  moveSpatialFocus,
+  resetSpatialNavMemory,
+} from './services/spatialNavigation';
 import type { PlayerSession } from './components/PlayerOverlay';
 import type { BooleanSettingKey, SettingsTab } from './components/SettingsView';
 
@@ -120,166 +126,6 @@ function loadStoredSettings(): SettingsState {
   }
 }
 
-function findLogicalDefaultTarget(
-  container: ParentNode | null,
-  allowInputFocus = true
-): HTMLElement | null {
-  if (!container) return null;
-  const preferredNodes = container.querySelectorAll<HTMLElement>(
-    '[data-default-focus="true"]:not([disabled])'
-  );
-  for (let i = 0; i < preferredNodes.length; i++) {
-    const el = preferredNodes[i];
-    if (!allowInputFocus && el.tagName === 'INPUT') continue;
-    const rect = el.getBoundingClientRect();
-    if (rect.width > 0 && rect.height > 0) return el;
-  }
-
-  const fallbackNodes = container.querySelectorAll<HTMLElement>(
-    allowInputFocus
-      ? 'button:not([disabled]), input:not([disabled]), a[href]'
-      : 'button:not([disabled]), a[href]'
-  );
-  for (let i = 0; i < fallbackNodes.length; i++) {
-    const el = fallbackNodes[i];
-    const rect = el.getBoundingClientRect();
-    if (rect.width > 0 && rect.height > 0) return el;
-  }
-  return null;
-}
-
-function moveSpatialFocus(direction: 'ArrowUp' | 'ArrowDown' | 'ArrowLeft' | 'ArrowRight') {
-  const nodes = document.querySelectorAll<HTMLElement>(
-    'button:not([disabled]), input:not([disabled]), a[href]'
-  );
-
-  // Single-pass DOMRect cache eliminates layout thrashing during rapid Firestick D-pad navigation
-  const items: { el: HTMLElement; rect: DOMRect; inRail: boolean }[] = [];
-  for (let i = 0; i < nodes.length; i++) {
-    const el = nodes[i];
-    const rect = el.getBoundingClientRect();
-    if (rect.width > 0 && rect.height > 0) {
-      items.push({ el, rect, inRail: Boolean(el.closest('[data-tv-zone="rail"]')) });
-    }
-  }
-
-  if (items.length === 0) return;
-
-  const isTv = document.documentElement.classList.contains('tv-mode');
-  const scrollBehavior: ScrollBehavior = isTv ? 'auto' : 'smooth';
-
-  const active = document.activeElement as HTMLElement | null;
-  const activeItem = active ? items.find((item) => item.el === active) : undefined;
-  if (!activeItem) {
-    const mainLogical = findLogicalDefaultTarget(document.querySelector('main'), !isTv);
-    const preferred =
-      mainLogical ??
-      items.find((item) => item.inRail && item.el.getAttribute('aria-current') === 'page')?.el ??
-      items[0].el;
-    preferred.focus({ preventScroll: isTv });
-    return;
-  }
-
-  const railItems = items.filter((item) => item.inRail);
-  const mainItems = items.filter((item) => !item.inRail);
-
-  // Inside the TV Navigation Rail: Up/Down moves cleanly down the vertical menu without jumping into main
-  if (activeItem.inRail && (direction === 'ArrowUp' || direction === 'ArrowDown')) {
-    const idx = railItems.indexOf(activeItem);
-    if (idx !== -1) {
-      const nextIdx = direction === 'ArrowDown' ? idx + 1 : idx - 1;
-      if (nextIdx >= 0 && nextIdx < railItems.length) {
-        const nextEl = railItems[nextIdx].el;
-        nextEl.focus({ preventScroll: true });
-        nextEl.scrollIntoView({ behavior: scrollBehavior, block: 'nearest', inline: 'nearest' });
-      }
-      return;
-    }
-  }
-
-  // Pressing Right from the Navigation Rail lands directly on the screen's logical primary button if visible
-  if (activeItem.inRail && direction === 'ArrowRight' && mainItems.length > 0) {
-    const mainDefault = findLogicalDefaultTarget(document.querySelector('main'), !isTv);
-    if (mainDefault) {
-      const r = mainDefault.getBoundingClientRect();
-      if (r.top >= -40 && r.bottom <= window.innerHeight + 120) {
-        mainDefault.focus({ preventScroll: true });
-        mainDefault.scrollIntoView({ behavior: scrollBehavior, block: 'nearest', inline: 'nearest' });
-        return;
-      }
-    }
-  }
-
-  // Pressing Right from the Navigation Rail always enters main content smoothly
-  const pool =
-    activeItem.inRail && direction === 'ArrowRight' && mainItems.length > 0
-      ? mainItems
-      : !activeItem.inRail && direction === 'ArrowLeft'
-        ? mainItems
-        : items;
-
-  const from = activeItem.rect;
-  const fromCx = from.left + from.width / 2;
-  const fromCy = from.top + from.height / 2;
-
-  let bestEl: HTMLElement | null = null;
-  let bestScore = Number.POSITIVE_INFINITY;
-
-  for (let i = 0; i < pool.length; i++) {
-    const item = pool[i];
-    if (item.el === activeItem.el) continue;
-    const rect = item.rect;
-    const cx = rect.left + rect.width / 2;
-    const cy = rect.top + rect.height / 2;
-    const dx = cx - fromCx;
-    const dy = cy - fromCy;
-
-    let primary = 0;
-    let secondary = 0;
-
-    if (direction === 'ArrowRight') {
-      if (dx <= 10) continue;
-      primary = dx;
-      secondary = Math.abs(dy);
-    } else if (direction === 'ArrowLeft') {
-      if (dx >= -10) continue;
-      primary = -dx;
-      secondary = Math.abs(dy);
-    } else if (direction === 'ArrowDown') {
-      if (dy <= 10) continue;
-      primary = dy;
-      secondary = Math.abs(dx);
-    } else if (direction === 'ArrowUp') {
-      if (dy >= -10) continue;
-      primary = -dy;
-      secondary = Math.abs(dx);
-    }
-
-    const score = primary + secondary * 2.4;
-    if (score < bestScore) {
-      bestScore = score;
-      bestEl = item.el;
-    }
-  }
-
-  // If pressing Left from the leftmost item in main content, cleanly return focus to the active rail item
-  if (!bestEl && !activeItem.inRail && direction === 'ArrowLeft' && railItems.length > 0) {
-    const activeRail =
-      railItems.find((item) => item.el.getAttribute('aria-current') === 'page') ??
-      railItems.reduce((closest, item) => {
-        const cCy = closest.rect.top + closest.rect.height / 2;
-        const eCy = item.rect.top + item.rect.height / 2;
-        return Math.abs(eCy - fromCy) < Math.abs(cCy - fromCy) ? item : closest;
-      }, railItems[0]);
-    bestEl = activeRail.el;
-  }
-
-  if (bestEl) {
-    bestEl.focus({ preventScroll: true });
-    bestEl.scrollIntoView({ behavior: scrollBehavior, block: 'nearest', inline: 'nearest' });
-  }
-}
-
 export default function App() {
   const layout = useAdaptiveLayout();
   const [route, setRoute] = useState<NavRoute>('home');
@@ -314,6 +160,7 @@ export default function App() {
   const restoreFocusRef = useRef<HTMLElement | null>(null);
   const skipNextRouteFocusRef = useRef<boolean>(false);
   const lastDpadMoveRef = useRef<number>(0);
+  const lastBackPressRef = useRef<number>(0);
   const wasStreamingRef = useRef<boolean>(false);
   const mainRef = useRef<HTMLElement | null>(null);
 
@@ -509,6 +356,9 @@ export default function App() {
 
   const prevNavFocusKeyRef = useRef<string>('');
 
+  // Track keyboard/D-pad vs pointer mode so the Gold selection highlight is always clearly visible
+  useEffect(() => installFocusInputModeTracking(), []);
+
   // Automatically place focus on the most logical primary button whenever navigating to a new screen or menu
   useEffect(() => {
     if (showSplash || playerSession || voiceModalOpen || pendingCellularSession) return;
@@ -522,6 +372,8 @@ export default function App() {
       skipNextRouteFocusRef.current = false;
       return;
     }
+
+    resetSpatialNavMemory();
 
     const main = mainRef.current ?? document.querySelector('main');
     if (!main) return;
@@ -1040,10 +892,41 @@ export default function App() {
     return () => window.removeEventListener('breezy-voice-result', onDirectAlexaIntent);
   }, [executeVoiceTranscript, voiceModalOpen]);
 
-  // Global Fire TV Remote Mapping (D-Pad, Back, Menu, Guide, Play/Pause, CH+/CH-, Alexa Voice)
+  // Global Fire TV Remote Mapping (D-Pad, Select, Back, Menu, Guide, Play/Pause, RW/FF, CH+/CH-, Alexa Voice)
   useEffect(() => {
     const dispatchGlobalAction = (action: FireRemoteAction, isRepeat = false) => {
-      if (voiceModalOpen) return;
+      if (showSplash || voiceModalOpen) return;
+
+      // Trap Fire TV remote navigation cleanly inside the Cellular Streaming Confirmation modal
+      if (pendingCellularSession) {
+        if (action === 'BACK') {
+          setPendingCellularSession(null);
+          return;
+        }
+        const modal = document.querySelector<HTMLElement>('[data-cellular-modal="true"]');
+        const buttons = modal
+          ? Array.from(modal.querySelectorAll<HTMLElement>('button:not([disabled])'))
+          : [];
+        if (action === 'UP' || action === 'DOWN' || action === 'LEFT' || action === 'RIGHT') {
+          if (buttons.length > 0) {
+            const active = document.activeElement as HTMLElement | null;
+            const idx = active ? buttons.indexOf(active) : -1;
+            const delta = action === 'UP' || action === 'LEFT' ? -1 : 1;
+            const nextIdx = idx === -1 ? 0 : (idx + delta + buttons.length) % buttons.length;
+            buttons[nextIdx].focus({ preventScroll: true });
+          }
+          return;
+        }
+        if (action === 'SELECT' || action === 'PLAY_PAUSE' || action === 'PLAY') {
+          const active = document.activeElement as HTMLElement | null;
+          if (active && modal?.contains(active) && active.tagName === 'BUTTON') {
+            active.click();
+          } else {
+            buttons[0]?.click();
+          }
+        }
+        return;
+      }
 
       if (action === 'VOICE_SEARCH') {
         handleActivateVoiceSearch();
@@ -1059,10 +942,23 @@ export default function App() {
       }
 
       if (action === 'MENU') {
+        if (route === 'settings') {
+          const tabOrder: SettingsTab[] = ['general', 'sources', 'updates', 'about'];
+          const tabNames: Record<SettingsTab, string> = {
+            general: 'General Settings',
+            sources: 'Sources & EPG',
+            updates: 'System & Updates',
+            about: 'About Breezy TV',
+          };
+          const nextTab = tabOrder[(tabOrder.indexOf(settingsTab) + 1) % tabOrder.length];
+          setSettingsTab(nextTab);
+          showToast(tabNames[nextTab]);
+          return;
+        }
         setSettingsTab(route === 'live' ? 'sources' : 'general');
         setPreviousRoute('settings');
         setRoute('settings');
-        window.scrollTo({ top: 0, behavior: 'smooth' });
+        window.scrollTo({ top: 0, behavior: layout.isTvMode ? 'auto' : 'smooth' });
         showToast('Opened Settings');
         return;
       }
@@ -1082,6 +978,15 @@ export default function App() {
         return;
       }
 
+      // Fast-scroll channel/catalog rows while browsing using Rewind / Fast Forward buttons
+      if (action === 'REWIND' || action === 'FAST_FORWARD') {
+        const dir = action === 'REWIND' ? 'ArrowUp' : 'ArrowDown';
+        for (let step = 0; step < 3; step += 1) {
+          moveSpatialFocus(dir);
+        }
+        return;
+      }
+
       if (action === 'PLAY_PAUSE' || action === 'PLAY') {
         const active = document.activeElement as HTMLElement | null;
         if (active && active.tagName === 'BUTTON' && !active.closest('[data-tv-zone="rail"]')) {
@@ -1098,25 +1003,58 @@ export default function App() {
 
       if (action === 'SELECT') {
         const active = document.activeElement as HTMLElement | null;
-        if (active && (active.tagName === 'BUTTON' || active.tagName === 'A')) {
+        if (!active || active === document.body) {
+          focusMainLogicalDefault();
+          return;
+        }
+        if (active.tagName === 'INPUT' || active.tagName === 'TEXTAREA' || active.tagName === 'SELECT') {
+          active.focus();
+          active.click();
+          return;
+        }
+        if (
+          active.tagName === 'BUTTON' ||
+          active.tagName === 'A' ||
+          active.getAttribute('role') === 'button' ||
+          active.getAttribute('role') === 'tab' ||
+          active.getAttribute('role') === 'switch' ||
+          active.getAttribute('role') === 'menuitem'
+        ) {
           active.click();
         }
         return;
       }
 
       if (action === 'BACK') {
+        const active = document.activeElement as HTMLElement | null;
+        if (active && (active.tagName === 'INPUT' || active.tagName === 'TEXTAREA')) {
+          active.blur();
+          focusMainLogicalDefault();
+          return;
+        }
         if (route === 'detail') {
           handleBackFromDetail();
           return;
         }
-        const target = document.activeElement as HTMLElement | null;
         const activeRailBtn =
           document.querySelector<HTMLElement>('[data-tv-zone="rail"] [aria-current="page"]') ??
           document.querySelector<HTMLElement>('[data-tv-zone="rail"] nav button');
-        if (activeRailBtn && !target?.closest('[data-tv-zone="rail"]')) {
+        if (activeRailBtn && !active?.closest('[data-tv-zone="rail"]')) {
           activeRailBtn.focus({ preventScroll: layout.isTvMode });
-        } else if (route !== 'home') {
+          return;
+        }
+        if (route !== 'home') {
           handleNavigate('home');
+          return;
+        }
+        // On Home navigation rail: require deliberate double-Back within 2.5s to exit APK
+        const now = Date.now();
+        if (now - lastBackPressRef.current < 2500) {
+          lastBackPressRef.current = 0;
+          window.BreezyFireRemote?.exitApp?.();
+        } else {
+          lastBackPressRef.current = now;
+          showToast('Press Back again to exit Breezy TV');
         }
         return;
       }
@@ -1138,7 +1076,7 @@ export default function App() {
     };
 
     const onKeyDown = (event: KeyboardEvent) => {
-      if (voiceModalOpen) return;
+      if (showSplash || voiceModalOpen) return;
       const target = event.target as HTMLElement | null;
       const isTyping = target?.tagName === 'INPUT' || target?.tagName === 'TEXTAREA';
       const action = mapKeyboardEventToFireAction(event, isTyping);
@@ -1151,8 +1089,10 @@ export default function App() {
     };
 
     const onNativeRemoteKey = (evt: Event) => {
-      const action = (evt as CustomEvent<{ action?: FireRemoteAction }>).detail?.action;
-      if (action) dispatchGlobalAction(action, false);
+      const detail = (evt as CustomEvent<{ action?: FireRemoteAction; repeat?: boolean }>).detail;
+      if (detail?.action) {
+        dispatchGlobalAction(detail.action, Boolean(detail.repeat));
+      }
     };
 
     window.addEventListener('keydown', onKeyDown);
@@ -1168,10 +1108,14 @@ export default function App() {
     handleChannelStep,
     handleNavigate,
     handleWatchLive,
+    layout.isTvMode,
     liveChannels,
+    pendingCellularSession,
     playerSession,
     route,
     selectedChannelId,
+    settingsTab,
+    showSplash,
     showToast,
     voiceModalOpen,
   ]);

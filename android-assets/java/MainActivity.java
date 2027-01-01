@@ -13,7 +13,9 @@ import android.content.IntentFilter;
 import android.content.pm.ActivityInfo;
 import android.content.pm.PackageManager;
 import android.content.res.Configuration;
+import android.graphics.Bitmap;
 import android.graphics.Color;
+import android.graphics.drawable.ColorDrawable;
 import android.graphics.drawable.Icon;
 import android.media.AudioManager;
 import android.net.ConnectivityManager;
@@ -33,6 +35,7 @@ import android.webkit.WebResourceRequest;
 import android.webkit.WebResourceResponse;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
+import androidx.activity.OnBackPressedCallback;
 import androidx.core.graphics.Insets;
 import androidx.core.view.ViewCompat;
 import androidx.core.view.WindowCompat;
@@ -40,9 +43,11 @@ import androidx.core.view.WindowInsetsCompat;
 import androidx.core.view.WindowInsetsControllerCompat;
 import com.getcapacitor.Bridge;
 import com.getcapacitor.BridgeActivity;
+import com.getcapacitor.BridgeWebChromeClient;
 import com.getcapacitor.BridgeWebViewClient;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
+import java.io.File;
 import java.io.FilterInputStream;
 import java.io.IOException;
 import java.io.InputStream;
@@ -52,6 +57,7 @@ import java.net.URL;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
@@ -75,6 +81,7 @@ public class MainActivity extends BridgeActivity {
     private static final String NATIVE_PROXY_PATH = "/__native_proxy";
     private static final String PROXY_USER_AGENT =
         "Mozilla/5.0 (Linux; Android 11; AFTMM) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36";
+    private static final long MAX_DISK_CACHE_BYTES = 25L * 1024L * 1024L; // 25 MB hard LRU disk cap
     private static final Pattern HLS_URI_ATTR_PATTERN = Pattern.compile(
         "URI=\"([^\"]+)\"",
         Pattern.CASE_INSENSITIVE
@@ -117,7 +124,17 @@ public class MainActivity extends BridgeActivity {
         configureEdgeToEdge();
         attachFireRemoteBridge();
         registerMediaReceivers();
+        getOnBackPressedDispatcher().addCallback(
+            this,
+            new OnBackPressedCallback(true) {
+                @Override
+                public void handleOnBackPressed() {
+                    dispatchRemoteActionToWeb("BACK", false);
+                }
+            }
+        );
         handleSearchIntent(getIntent());
+        enforceDiskCacheCapAsync();
     }
 
     @Override
@@ -162,11 +179,14 @@ public class MainActivity extends BridgeActivity {
     private void configureEdgeToEdge() {
         Window window = getWindow();
         if (window == null) return;
+        int surfaceDark = Color.parseColor("#0B0D12");
+        window.setBackgroundDrawable(new ColorDrawable(surfaceDark));
         WindowCompat.setDecorFitsSystemWindows(window, false);
         window.setStatusBarColor(Color.TRANSPARENT);
         window.setNavigationBarColor(Color.TRANSPARENT);
 
         View decorView = window.getDecorView();
+        decorView.setBackgroundColor(surfaceDark);
         WindowInsetsControllerCompat controller = WindowCompat.getInsetsController(window, decorView);
         if (controller != null) {
             controller.setAppearanceLightStatusBars(false);
@@ -308,8 +328,11 @@ public class MainActivity extends BridgeActivity {
 
     private void configureUniversalMediaWebView(WebView webView) {
         if (mediaWebViewConfigured || webView == null) return;
-        // Force GPU hardware layer compositing for silky 60fps Firestick scrolling & video rendering
-        webView.setLayerType(View.LAYER_TYPE_HARDWARE, null);
+        // CRITICAL: Keep LAYER_TYPE_NONE (with android:hardwareAccelerated="true" on <application>).
+        // Using LAYER_TYPE_HARDWARE forces WebView into an offscreen FBO texture, which blocks
+        // MediaCodec hardware <video> surface compositing on Fire OS / Android GPUs (white screen with audio).
+        webView.setLayerType(View.LAYER_TYPE_NONE, null);
+        webView.setBackgroundColor(Color.parseColor("#0B0D12"));
         WebSettings ws = webView.getSettings();
         if (ws != null) {
             // Allow live TV/HLS streams to start immediately after async manifest load on Firestick remote click
@@ -321,6 +344,7 @@ public class MainActivity extends BridgeActivity {
             ws.setDatabaseEnabled(true);
         }
         if (this.bridge != null) {
+            webView.setWebChromeClient(new BreezyVideoWebChromeClient(this.bridge));
             this.bridge.setWebViewClient(new BreezyNativeProxyWebViewClient(this.bridge));
         }
         mediaWebViewConfigured = true;
@@ -461,6 +485,27 @@ public class MainActivity extends BridgeActivity {
                     // Ignore disconnect errors
                 }
             }
+        }
+    }
+
+    /**
+     * Prevents Android WebView from painting its default white/light-gray placeholder poster
+     * over HTML5 <video> elements during hardware surface initialization.
+     */
+    private class BreezyVideoWebChromeClient extends BridgeWebChromeClient {
+        private Bitmap darkPosterBitmap;
+
+        BreezyVideoWebChromeClient(Bridge bridge) {
+            super(bridge);
+        }
+
+        @Override
+        public Bitmap getDefaultVideoPoster() {
+            if (darkPosterBitmap == null || darkPosterBitmap.isRecycled()) {
+                darkPosterBitmap = Bitmap.createBitmap(1, 1, Bitmap.Config.ARGB_8888);
+                darkPosterBitmap.eraseColor(Color.parseColor("#0B0D12"));
+            }
+            return darkPosterBitmap;
         }
     }
 
@@ -863,55 +908,105 @@ public class MainActivity extends BridgeActivity {
         webView.post(() -> webView.evaluateJavascript(js, null));
     }
 
-    private void dispatchRemoteActionToWeb(String actionName) {
+    private void dispatchRemoteActionToWeb(String actionName, boolean isRepeat) {
         if (this.bridge == null) return;
         WebView webView = this.bridge.getWebView();
         if (webView == null) return;
         String js =
+            "document.documentElement.classList.add('keyboard-nav');" +
             "window.dispatchEvent(new CustomEvent('breezy-remote-key', { detail: { action: " +
             JSONObject.quote(actionName) +
+            ", repeat: " +
+            (isRepeat ? "true" : "false") +
             " } }));";
         webView.post(() -> webView.evaluateJavascript(js, null));
     }
 
-    @Override
-    public boolean dispatchKeyEvent(KeyEvent event) {
-        if (event.getAction() == KeyEvent.ACTION_DOWN) {
-            switch (event.getKeyCode()) {
-                case KeyEvent.KEYCODE_SEARCH:
-                case KeyEvent.KEYCODE_ASSIST:
-                case KeyEvent.KEYCODE_VOICE_ASSIST:
-                    dispatchRemoteActionToWeb("VOICE_SEARCH");
-                    return true;
-                case KeyEvent.KEYCODE_MENU:
-                    dispatchRemoteActionToWeb("MENU");
-                    return true;
-                case KeyEvent.KEYCODE_GUIDE:
-                    dispatchRemoteActionToWeb("GUIDE");
-                    return true;
-                case KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE:
-                    dispatchRemoteActionToWeb("PLAY_PAUSE");
-                    return true;
-                case KeyEvent.KEYCODE_MEDIA_PLAY:
-                    dispatchRemoteActionToWeb("PLAY");
-                    return true;
-                case KeyEvent.KEYCODE_MEDIA_PAUSE:
-                    dispatchRemoteActionToWeb("PAUSE");
-                    return true;
-                case KeyEvent.KEYCODE_MEDIA_REWIND:
-                    dispatchRemoteActionToWeb("REWIND");
-                    return true;
-                case KeyEvent.KEYCODE_MEDIA_FAST_FORWARD:
-                    dispatchRemoteActionToWeb("FAST_FORWARD");
-                    return true;
-                case KeyEvent.KEYCODE_CHANNEL_UP:
-                    dispatchRemoteActionToWeb("CHANNEL_UP");
-                    return true;
-                case KeyEvent.KEYCODE_CHANNEL_DOWN:
-                    dispatchRemoteActionToWeb("CHANNEL_DOWN");
-                    return true;
+    /**
+     * Maps Amazon Fire TV Voice Remote (Lite, 2nd Gen, 3rd Gen, Pro & Fire TV Edition)
+     * hardware KeyCodes into canonical Breezy TV remote actions.
+     * Deliberately leaves HOME, VOLUME_UP/DOWN/MUTE, and POWER untouched for Fire OS / TV IR / HDMI-CEC.
+     */
+    private String mapFireKeyCodeToAction(int keyCode) {
+        switch (keyCode) {
+            case KeyEvent.KEYCODE_BACK:
+            case KeyEvent.KEYCODE_ESCAPE:
+                return "BACK";
+            case KeyEvent.KEYCODE_SEARCH:
+            case KeyEvent.KEYCODE_ASSIST:
+            case KeyEvent.KEYCODE_VOICE_ASSIST:
+                return "VOICE_SEARCH";
+            case KeyEvent.KEYCODE_MENU:
+            case KeyEvent.KEYCODE_INFO:
+                return "MENU";
+            case KeyEvent.KEYCODE_GUIDE:
+            case KeyEvent.KEYCODE_TV:
+            case KeyEvent.KEYCODE_TV_INPUT:
+            case KeyEvent.KEYCODE_BOOKMARK:
+                return "GUIDE";
+            case KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE:
+                return "PLAY_PAUSE";
+            case KeyEvent.KEYCODE_MEDIA_PLAY:
+                return "PLAY";
+            case KeyEvent.KEYCODE_MEDIA_PAUSE:
+                return "PAUSE";
+            case KeyEvent.KEYCODE_MEDIA_REWIND:
+            case KeyEvent.KEYCODE_MEDIA_STEP_BACKWARD:
+            case KeyEvent.KEYCODE_MEDIA_SKIP_BACKWARD:
+                return "REWIND";
+            case KeyEvent.KEYCODE_MEDIA_FAST_FORWARD:
+            case KeyEvent.KEYCODE_MEDIA_STEP_FORWARD:
+            case KeyEvent.KEYCODE_MEDIA_SKIP_FORWARD:
+                return "FAST_FORWARD";
+            case KeyEvent.KEYCODE_CHANNEL_UP:
+            case KeyEvent.KEYCODE_MEDIA_NEXT:
+                return "CHANNEL_UP";
+            case KeyEvent.KEYCODE_CHANNEL_DOWN:
+            case KeyEvent.KEYCODE_MEDIA_PREVIOUS:
+                return "CHANNEL_DOWN";
+            default:
+                break;
+        }
+
+        // On Fire TV / Android TV, intercept D-Pad & Select natively so Android WebView focus
+        // never fights Breezy TV's predictable row-first spatial navigation or double-fires keys.
+        if (isTvDevice()) {
+            switch (keyCode) {
+                case KeyEvent.KEYCODE_DPAD_UP:
+                    return "UP";
+                case KeyEvent.KEYCODE_DPAD_DOWN:
+                    return "DOWN";
+                case KeyEvent.KEYCODE_DPAD_LEFT:
+                    return "LEFT";
+                case KeyEvent.KEYCODE_DPAD_RIGHT:
+                    return "RIGHT";
+                case KeyEvent.KEYCODE_DPAD_CENTER:
+                case KeyEvent.KEYCODE_ENTER:
+                case KeyEvent.KEYCODE_NUMPAD_ENTER:
+                    return "SELECT";
+                case KeyEvent.KEYCODE_PAGE_UP:
+                    return "CHANNEL_UP";
+                case KeyEvent.KEYCODE_PAGE_DOWN:
+                    return "CHANNEL_DOWN";
                 default:
                     break;
+            }
+        }
+
+        return null;
+    }
+
+    @Override
+    public boolean dispatchKeyEvent(KeyEvent event) {
+        String mappedAction = mapFireKeyCodeToAction(event.getKeyCode());
+        if (mappedAction != null) {
+            if (event.getAction() == KeyEvent.ACTION_DOWN) {
+                dispatchRemoteActionToWeb(mappedAction, event.getRepeatCount() > 0);
+                return true;
+            }
+            if (event.getAction() == KeyEvent.ACTION_UP) {
+                // Consume matching key release so WebView never triggers duplicate clicks or OS back.
+                return true;
             }
         }
         return super.dispatchKeyEvent(event);
@@ -1006,5 +1101,102 @@ public class MainActivity extends BridgeActivity {
                 }
             });
         }
+
+        @JavascriptInterface
+        public long getNativeCacheBytes() {
+            return computeDirectorySizeBytes(getCacheDir());
+        }
+
+        @JavascriptInterface
+        public void clearNativeCache() {
+            runOnUiThread(() -> {
+                if (MainActivity.this.bridge != null) {
+                    WebView webView = MainActivity.this.bridge.getWebView();
+                    if (webView != null) {
+                        webView.clearCache(true);
+                    }
+                }
+            });
+            new Thread(() -> clearDirectoryContents(getCacheDir()), "breezy-cache-clear").start();
+        }
+
+        @JavascriptInterface
+        public void enforceNativeCacheCap() {
+            enforceDiskCacheCapAsync();
+        }
+
+        @JavascriptInterface
+        public void exitApp() {
+            runOnUiThread(MainActivity.this::finish);
+        }
+    }
+
+    private void collectFilesRecursive(File dir, List<File> out) {
+        if (dir == null || !dir.exists()) return;
+        File[] children = dir.listFiles();
+        if (children == null) return;
+        for (File child : children) {
+            if (child == null) continue;
+            if ("update_staging".equals(child.getName())) continue;
+            if (child.isDirectory()) {
+                collectFilesRecursive(child, out);
+            } else if (child.isFile()) {
+                out.add(child);
+            }
+        }
+    }
+
+    private long computeDirectorySizeBytes(File dir) {
+        List<File> files = new ArrayList<>();
+        collectFilesRecursive(dir, files);
+        long total = 0L;
+        for (File f : files) {
+            total += Math.max(0L, f.length());
+        }
+        return total;
+    }
+
+    private void clearDirectoryContents(File dir) {
+        if (dir == null || !dir.exists()) return;
+        File[] children = dir.listFiles();
+        if (children == null) return;
+        for (File child : children) {
+            if (child == null || "update_staging".equals(child.getName())) continue;
+            if (child.isDirectory()) {
+                clearDirectoryContents(child);
+            }
+            //noinspection ResultOfMethodCallIgnored
+            child.delete();
+        }
+    }
+
+    /**
+     * Enforces a strict 25 MB LRU cap on Android/Firestick cacheDir (WebView HTTP & logo images)
+     * so 8GB/16GB Firesticks never suffer storage bloat over time.
+     */
+    private void enforceDiskCacheCapAsync() {
+        new Thread(() -> {
+            try {
+                File cacheRoot = getCacheDir();
+                List<File> files = new ArrayList<>();
+                collectFilesRecursive(cacheRoot, files);
+                long total = 0L;
+                for (File f : files) {
+                    total += Math.max(0L, f.length());
+                }
+                if (total <= MAX_DISK_CACHE_BYTES) return;
+                long target = (long) (MAX_DISK_CACHE_BYTES * 0.85);
+                files.sort(Comparator.comparingLong(File::lastModified));
+                for (File f : files) {
+                    if (total <= target) break;
+                    long len = Math.max(0L, f.length());
+                    if (f.delete()) {
+                        total -= len;
+                    }
+                }
+            } catch (Exception ignored) {
+                // Non-fatal cache sweep
+            }
+        }, "breezy-cache-cap").start();
     }
 }

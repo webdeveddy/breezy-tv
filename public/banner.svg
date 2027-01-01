@@ -1,8 +1,8 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="320" height="180" viewBox="0 0 320 180">
+<svg xmlns="http://www.w3.org/2000/svg" width="640" height="360" viewBox="0 0 640 360">
   <defs>
-    <radialGradient id="aura" cx="50%" cy="42%" r="55%">
-      <stop offset="0%" stop-color="#00D4FF" stop-opacity="0.22" />
-      <stop offset="50%" stop-color="#00FFB2" stop-opacity="0.08" />
+    <radialGradient id="aura" cx="26%" cy="50%" r="44%">
+      <stop offset="0%" stop-color="#00D4FF" stop-opacity="0.24" />
+      <stop offset="52%" stop-color="#00FFB2" stop-opacity="0.09" />
       <stop offset="100%" stop-color="#0B0D12" stop-opacity="0" />
     </radialGradient>
     <linearGradient id="ribbon" x1="12%" y1="8%" x2="92%" y2="88%">
@@ -12,13 +12,13 @@
     </linearGradient>
     <linearGradient id="tri" x1="0%" y1="0%" x2="100%" y2="100%">
       <stop offset="0%" stop-color="#FFFFFF" />
-      <stop offset="25%" stop-color="#00D4FF" />
+      <stop offset="28%" stop-color="#00D4FF" />
       <stop offset="100%" stop-color="#00FFB2" />
     </linearGradient>
   </defs>
-  <rect width="320" height="180" fill="#0B0D12" />
-  <rect width="320" height="180" fill="url(#aura)" />
-  <g transform="translate(115 22) scale(1.42)">
+  <rect width="640" height="360" fill="#0B0D12" />
+  <rect width="640" height="360" fill="url(#aura)" />
+  <g transform="translate(88 78) scale(3.02)">
     <path
       d="M17 31.5V12.2C17 7.8 21.8 5.2 25.5 7.5L47.8 21.2C51.2 23.3 51.2 28.2 47.8 30.3L22.2 45.8C19.2 47.6 17 50.8 17 54.2"
       fill="none"
@@ -45,13 +45,12 @@
     />
   </g>
   <text
-    x="160"
-    y="152"
-    text-anchor="middle"
-    font-family="Outfit, system-ui, sans-serif"
-    font-weight="700"
-    font-size="24"
-    letter-spacing="2.4"
+    x="266"
+    y="198"
+    font-family="Outfit, 'Plus Jakarta Sans', system-ui, sans-serif"
+    font-weight="800"
+    font-size="56"
+    letter-spacing="4"
   >
     <tspan fill="#FFFFFF">BREEZY </tspan>
     <tspan fill="#00D4FF">TV</tspan>

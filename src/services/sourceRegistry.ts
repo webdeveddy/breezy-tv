@@ -11,6 +11,7 @@ import {
   parseM3uAsync,
   type ParsedM3uEntry,
 } from './m3uParser';
+import { enforceLogoCacheCap, pruneExpiredEpgPrograms } from './storageCacheManager';
 
 export interface SourceLoadStatus {
   sourceId: string;
@@ -325,8 +326,14 @@ export async function loadCachedEpgMapWithMeta(): Promise<{
   const cached = await idbGet<{ map: Record<string, EpgProgrammeItem[]>; savedAt: number }>(
     EPG_CACHE_KEY
   );
+  const rawMap = cached?.map && typeof cached.map === 'object' ? cached.map : {};
+  const { prunedMap, removedPrograms } = pruneExpiredEpgPrograms(rawMap);
+  if (removedPrograms > 0) {
+    // Persist the cleaned map asynchronously so expired schedules (>2h old) free Firestick space
+    void idbSet(EPG_CACHE_KEY, { map: prunedMap, savedAt: cached?.savedAt ?? Date.now() });
+  }
   return {
-    map: cached?.map && typeof cached.map === 'object' ? cached.map : {},
+    map: prunedMap,
     savedAt: cached?.savedAt ?? 0,
   };
 }
@@ -337,7 +344,9 @@ export async function loadCachedEpgMap(): Promise<Record<string, EpgProgrammeIte
 }
 
 export async function saveCachedEpgMap(map: Record<string, EpgProgrammeItem[]>): Promise<void> {
-  await idbSet(EPG_CACHE_KEY, { map, savedAt: Date.now() });
+  const { prunedMap } = pruneExpiredEpgPrograms(map);
+  await idbSet(EPG_CACHE_KEY, { map: prunedMap, savedAt: Date.now() });
+  void enforceLogoCacheCap();
 }
 
 function isLocalLanUrl(url: string): boolean {

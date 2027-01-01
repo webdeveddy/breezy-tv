@@ -1,0 +1,70 @@
+// =============================================================================
+// Breezy TV — Firestick / Android Release Size Optimization Script
+// Applied cleanly onto Capacitor's android/app/build.gradle during release builds.
+// =============================================================================
+
+android {
+    defaultConfig {
+        // Strip 70+ unused AndroidX/AppCompat locale tables (~1.2 MB savings)
+        resConfigs "en"
+        vectorDrawables.useSupportLibrary = true
+    }
+
+    // Optional Firestick-optimized ABI splits: run with `-PsplitAbi=true`
+    // Produces lean armeabi-v7a (Firestick Lite/HD/4K), arm64-v8a (4K Max/Cube/Phones),
+    // and universalApk alongside them.
+    if (project.hasProperty("splitAbi") && project.property("splitAbi").toString() == "true") {
+        splits {
+            abi {
+                enable true
+                reset()
+                include "armeabi-v7a", "arm64-v8a"
+                universalApk true
+            }
+        }
+    } else {
+        defaultConfig {
+            ndk {
+                abiFilters "arm64-v8a", "armeabi-v7a"
+            }
+        }
+    }
+
+    signingConfigs {
+        breezyRelease {
+            def ksPath = System.getenv("BREEZY_KEYSTORE_PATH")
+            if (ksPath && file(ksPath).exists()) {
+                storeFile file(ksPath)
+                storePassword System.getenv("BREEZY_KEYSTORE_PASSWORD") ?: ""
+                keyAlias System.getenv("BREEZY_KEY_ALIAS") ?: "breezy"
+                keyPassword System.getenv("BREEZY_KEY_PASSWORD") ?: ""
+            }
+        }
+    }
+
+    buildTypes {
+        release {
+            minifyEnabled true
+            shrinkResources true
+            proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
+            def ksPath = System.getenv("BREEZY_KEYSTORE_PATH")
+            signingConfig (ksPath && file(ksPath).exists()
+                ? signingConfigs.breezyRelease
+                : signingConfigs.debug)
+        }
+    }
+
+    packagingOptions {
+        resources {
+            excludes += [
+                "META-INF/LICENSE*",
+                "META-INF/NOTICE*",
+                "META-INF/AL2.0",
+                "META-INF/LGPL2.1",
+                "META-INF/*.kotlin_module",
+                "DebugProbesKt.bin",
+                "kotlin-tooling-metadata.json"
+            ]
+        }
+    }
+}

@@ -1,52 +1,68 @@
 # Breezy TV
 
-Production-ready 10-foot Fire TV / Android TV streaming application built with React, Vite, Express, TypeScript, Tailwind CSS, and adaptive `hls.js` playback.
+**Fast, zero-clutter Live TV & media player built for Fire TV and Android.**
 
-## Features
+Stream Live TV, FAST channels, and your own playlists effortlessly. Designed from the ground up for 10-foot Fire TV navigation with instant playback, smart categories, and zero setup required.
 
-- **Zero-Setup Verified Content & DefaultSourcesRegistry:** Pre-loaded, individually toggleable live playlists across Free-to-Air, Global Quick-Start, FAST channels (Pluto TV CA, Plex CA, Samsung TV Plus), and iptv-org category packs (News, Sports, Kids, Documentaries), plus custom M3U URLs, Xtream Codes API, and local HDHomeRun (`http://hdhomerun.local/lineup.m3u`).
-- **Lightweight Compressed XMLTV EPG Pipeline:** Stream-decompresses `.xml.gz` EPG feeds (Canada with automatic Open-EPG backup, US, Pluto TV CA, Plex, Samsung TV Plus) off the main thread, parses only active playlist `tvg-id` entries, and respects per-program timezone offsets.
-- **Stream Health & Multi-Player Resilience:** Asynchronous non-blocking M3U/M3U8 parser with automatic channel deduplication, failover mirrors, logo caching, dead-stream auto-flagging, `hls.js` exponential backoff retry, and one-click **Open in External Player** (`ACTION_VIEW` intents for VLC, Kodi, and MX Player).
-- **Manual-Only Atomic GitHub Updater (`webdeveddy/breezy-tv`):** Zero background polling or startup checks. Only runs when triggered under `Settings → Updates`, scanning GitHub Releases and the `main` branch tree against `local_manifest.json`, staging into `update_staging/`, verifying HTTP 200 / byte size / SHA-256 / Git blob SHA-1 / syntax or APK header, swapping atomically with `active_backup/`, and rolling back cleanly on any failure or cancel.
+---
 
-## Local Development & Production Build
+## Key Features
+
+- **Zero-Setup Verified Live TV & FAST Networks:** Pre-loaded, individually toggleable playlists across Pluto TV (CA/US), Plex Live TV (CA/US), Samsung TV Plus (CA/US), The Roku Channel, Tubi Live TV, Free-TV Curated HD, m3u.codes official packs, and iptv-org categories—with compressed `.xml.gz` XMLTV EPG.
+- **Multi-Protocol Add Server Wizard & `ServerSyncManager`:** Connect M3U Plus URLs, Xtream Codes API, Stalker/MAG portals, or local HDHomeRun tuners with duplicate normalization and pre-commit live link verification.
+- **Native Amazon Fire TV Remote & 10-Foot UI:** Full native key remapping (D-Pad, Select, Back with double-Back exit guard, Menu, Guide, Play/Pause, Rewind/FF channel surf, CH+/CH-, Alexa Voice Search), predictable row-first navigation, high-contrast Gold focus highlight, and 16:9 Fire TV Home launcher banner (`tv_banner.webp` + Vector Drawable fallback).
+- **In-Player Live TV Guide & Full-Screen Adaptive Video:** Pull up the Live TV Guide while watching without stopping your stream, fit full-screen without cropping on any TV/phone/foldable, and schedule Sleep Timers (30 / 60 / 90 / 120 / 180 min).
+- **Firestick-Lean Storage & Cache Caps:** R8-minified APK with resource shrinking, English-only locale stripping, pure vector adaptive icons & splash screen, 25 MB LRU channel logo disk cache cap, automatic 2-hour expired EPG purge, and one-click **Clear Image & EPG Cache** under `Settings → System & Updates` and `Settings → About Breezy TV`.
+- **Manual-Only Atomic GitHub Updater (`webdeveddy/breezy-tv`):** Zero background polling. Only runs when clicked under `Settings → System & Updates`, staging with SHA-256 / Git blob verification and atomic zero-corruption rollback.
+
+---
+
+## Local Development
 
 ```bash
 npm install
 npm run dev      # Express + Vite middleware on http://0.0.0.0:3000
 npm run lint     # TypeScript strict check
-npm run build    # Production bundle in dist/
+npm run build    # Lean production bundle in dist/ (strips raw workspace artwork)
 npm start        # Production Express server (node server.ts)
 ```
 
-## Publishing Updates to `webdeveddy/breezy-tv` for the Manual Firestick Updater
+---
 
-1. **Publishing a New Compiled Fire TV APK Release:**
-   - Bump the version tag (e.g., `v4.3.0`) and create a GitHub Release on `https://github.com/webdeveddy/breezy-tv/releases/new`.
-   - Attach your signed `.apk` file (e.g., `breezy-tv-v4.3.0.apk`) and optionally paste its SHA-256 checksum (`sha256sum breezy-tv-v4.3.0.apk`) in the release notes.
-   - On Fire TV, navigate to `Settings → Updates`, click **Check for Updates**, review the release notes & APK size, and press **Install Update**.
-   - Ensure **Install Unknown Apps** (`REQUEST_INSTALL_PACKAGES`) is enabled for Breezy TV under `Settings → My Fire TV → Developer Options` so Android's `FileProvider` system installer can complete the upgrade.
+## Building the Minified Firestick-Ready Release APK (Universal + ABI Splits)
 
-2. **Pushing Config, Playlist, or UI Asset Updates (No Full Reinstall Required):**
-   - Commit and push updated `.json`, `.m3u`, `.m3u8`, `.svg`, `.png`, `.jpg`, `.css`, or `.xml` files to the `main` branch of `webdeveddy/breezy-tv`.
-   - When the user clicks **Check for Updates** in `Settings → Updates`, the updater compares remote Git blob SHAs against `local_manifest.json`, lists every modified/added file with exact byte sizes, verifies checksums + syntax in `update_staging/`, and commits atomically.
+```bash
+# 1. Build lean web bundle (drops sourcemaps & raw >1MB artwork)
+npm run build
 
-## Packaging & Sideloading to Amazon Fire TV Stick (Capacitor + ADB)
+# 2. Wrap with Capacitor 6 + copy optimized Fire TV vector assets, WebP banner, R8 rules & manifest
+npx cap init "Breezy TV" "tv.breezy.app" --web-dir=dist
+npx cap add android
+npx cap sync android
+rm -rf android/app/src/main/res/drawable-port-* android/app/src/main/res/drawable-land-* \
+       android/app/src/main/res/drawable/splash.png \
+       android/app/src/main/res/mipmap-*/ic_launcher_foreground.png
+cp -rf android-assets/res/* android/app/src/main/res/
+cp -f android-assets/AndroidManifest.xml android/app/src/main/AndroidManifest.xml
+cp -f android-assets/proguard-rules.pro android/app/proguard-rules.pro
+cp -f android-assets/gradle/breezy-release-optimize.gradle android/app/breezy-release-optimize.gradle
+cp -f android-assets/java/MainActivity.java android/app/src/main/java/tv/breezy/app/MainActivity.java
+echo 'apply from: "breezy-release-optimize.gradle"' >> android/app/build.gradle
 
-1. Wrap `dist/` into an Android TV / Fire OS APK using Capacitor:
-   ```bash
-   npm install @capacitor/core @capacitor/cli @capacitor/android
-   npx cap init "Breezy TV" "tv.breezy.app" --web-dir=dist
-   npm run build
-   npx cap add android
-   npx cap sync android
-   cd android && ./gradlew assembleDebug
-   ```
-   *(Declare `android.software.leanback` (`required="false"`), `LEANBACK_LAUNCHER`, and `REQUEST_INSTALL_PACKAGES` + a `FileProvider` entry in `android/app/src/main/AndroidManifest.xml` for Fire TV launcher & APK updates.)*
+# 3. Compile minified release APKs (Universal + ultra-small Firestick armeabi-v7a & arm64-v8a splits)
+cd android && ./gradlew assembleRelease -PsplitAbi=true
+```
 
-2. Sideload over ADB:
-   ```bash
-   adb connect <FIRESTICK_IP>:5555
-   adb install -r android/app/build/outputs/apk/debug/app-debug.apk
-   adb shell monkey -p tv.breezy.app -c android.intent.category.LEANBACK_LAUNCHER 1
-   ```
+### Sideloading to Amazon Fire TV Stick over ADB
+
+```bash
+adb connect <FIRESTICK_IP>:5555
+# Firestick Lite / HD / 4K (1st Gen, 32-bit ARM — smallest APK):
+adb install -r android/app/build/outputs/apk/release/app-armeabi-v7a-release.apk
+# Firestick 4K Max / Cube / Modern Android (64-bit ARM):
+adb install -r android/app/build/outputs/apk/release/app-arm64-v8a-release.apk
+# Launch on Fire TV:
+adb shell monkey -p tv.breezy.app -c android.intent.category.LEANBACK_LAUNCHER 1
+```
+
+See [`store_metadata/firetv_listing.md`](./store_metadata/firetv_listing.md) for the complete Amazon Appstore / sideloading store listing, changelog template, and exact asset dimensions.

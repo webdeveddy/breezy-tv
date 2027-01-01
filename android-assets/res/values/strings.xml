@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Breezy TV</string>
+    <string name="title_activity_main">Breezy TV</string>
+    <string name="package_name">tv.breezy.app</string>
+    <string name="custom_url_scheme">tv.breezy.app</string>
+    <string name="app_version_name">4.2.0</string>
+    <string name="app_tagline">Fast, zero-clutter Live TV &amp; media player built for Fire TV and Android.</string>
+    <string name="app_short_description">Stream Live TV, FAST channels, and your own playlists effortlessly. Designed from the ground up for 10-foot Fire TV navigation with instant playback, smart categories, and zero setup required.</string>
+    <string name="app_full_description">Breezy TV is a lightweight, 100% open-source Live TV and media player engineered specifically for Amazon Fire TV Stick, Android TV, tablets, and mobile devices. Enjoy instant zero-setup access to verified FAST networks and Free-to-Air broadcasters, connect custom M3U Plus, Xtream Codes, Stalker/MAG portals, or local HDHomeRun tuners, browse a live In-Player TV Guide while watching, set automatic sleep timers, and stay up to date via the manual-only GitHub Atomic Updater.</string>
+    <string name="search_hint">Search channels, movies, or shows…</string>
+</resources>

@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { GitBranch, Mic, Moon, Radio, RefreshCw, SlidersHorizontal, Smartphone, Tv, User } from 'lucide-react';
+import { GitBranch, Info, Mic, Moon, Radio, RefreshCw, SlidersHorizontal, Smartphone, Tv, User } from 'lucide-react';
 import type { CellularQualityCap, SettingsState, SleepTimerMinutes } from '../data/catalog';
 import type { CustomPlaylistSource } from '../data/defaultSources';
 import { FIRE_REMOTE_SHORTCUTS } from '../services/fireTvRemote';
@@ -18,10 +18,11 @@ import type {
   SourceRegistryConfig,
 } from '../services/sourceRegistry';
 import type { AdaptiveLayoutState } from '../services/windowClassEngine';
+import { AboutSettingsPanel } from './AboutSettingsPanel';
 import { SourcesSettingsPanel } from './SourcesSettingsPanel';
 import { UpdatesSettingsPanel } from './UpdatesSettingsPanel';
 
-export type SettingsTab = 'general' | 'sources' | 'updates';
+export type SettingsTab = 'general' | 'sources' | 'updates' | 'about';
 
 export type BooleanSettingKey = {
   [K in keyof SettingsState]: SettingsState[K] extends boolean ? K : never;
@@ -84,10 +85,10 @@ function SettingToggleRow({
       aria-checked={enabled}
       data-default-focus={defaultFocus ? 'true' : undefined}
       onClick={onToggle}
-      className={`flex min-h-[56px] w-full cursor-pointer items-center justify-between gap-4 rounded-2xl bg-surface-container-low p-4 text-left transition-transform duration-150 focus:outline-none focus-visible:ring-[3px] focus-visible:ring-primary ${
+      className={`flex min-h-[56px] w-full cursor-pointer items-center justify-between gap-4 rounded-2xl border bg-surface-container-low p-4 text-left transition-colors duration-150 focus:outline-none ${
         highlighted
-          ? 'ring-[3px] ring-primary tv-focus-card'
-          : 'border border-outline hover:border-primary'
+          ? 'border-primary/75'
+          : 'border-outline hover:border-primary'
       }`}
     >
       <div className="flex flex-col gap-0.5">
@@ -113,6 +114,7 @@ const SETTINGS_TABS: { id: SettingsTab; label: string; icon: typeof SlidersHoriz
   { id: 'general', label: 'General', icon: SlidersHorizontal },
   { id: 'sources', label: 'Sources & EPG', icon: Radio },
   { id: 'updates', label: 'System & Updates', icon: GitBranch },
+  { id: 'about', label: 'About Breezy TV', icon: Info },
 ];
 
 const CELLULAR_CAP_OPTIONS: { id: CellularQualityCap; label: string; hint: string }[] = [
@@ -649,6 +651,19 @@ export function SettingsView({
         <UpdatesSettingsPanel
           triggerManualCheckNonce={manualCheckNonce}
           onUpdateCommitted={onUpdateCommitted}
+          onCacheCleared={onClearCache}
+        />
+      )}
+
+      {activeTab === 'about' && (
+        <AboutSettingsPanel
+          layout={layout}
+          totalLiveChannels={totalLiveChannels}
+          onCheckForUpdates={() => {
+            setActiveTab('updates');
+            setManualCheckNonce((n) => n + 1);
+          }}
+          onCacheCleared={onClearCache}
         />
       )}
     </div>

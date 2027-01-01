@@ -5,6 +5,7 @@ import {
   Copy,
   ExternalLink,
   FastForward,
+  ListVideo,
   Lock,
   Maximize2,
   Minimize2,
@@ -57,6 +58,7 @@ import {
 } from '../services/fireTvRemote';
 import type { AdaptiveLayoutState } from '../services/windowClassEngine';
 import { BreezyBrandMark } from './BreezyBrandLogo';
+import { InPlayerTvGuide } from './InPlayerTvGuide';
 
 export interface NextEpisodeTarget {
   mediaId: string;
@@ -161,6 +163,21 @@ function formatSleepCountdown(seconds: number, compact = false): string {
   return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
 }
 
+function isHlsVideoCodecSupported(videoCodec?: string): boolean {
+  if (!videoCodec || !videoCodec.trim()) return true;
+  const clean = videoCodec.trim();
+  if (typeof window !== 'undefined' && typeof window.MediaSource?.isTypeSupported === 'function') {
+    if (window.MediaSource.isTypeSupported(`video/mp4; codecs="${clean}"`)) {
+      return true;
+    }
+    if (window.MediaSource.isTypeSupported(`video/mp2t; codecs="${clean}"`)) {
+      return true;
+    }
+    return false;
+  }
+  return /^avc/i.test(clean);
+}
+
 export function PlayerOverlay({
   layout,
   session,
@@ -182,6 +199,8 @@ export function PlayerOverlay({
   const osdTimerRef = useRef<number | null>(null);
   const retryTimerRef = useRef<number | null>(null);
   const connectWatchdogRef = useRef<number | null>(null);
+  const blankVideoWatchdogRef = useRef<number | null>(null);
+  const blankVideoRecoveryCountRef = useRef<number>(0);
   const seekBadgeTimerRef = useRef<number | null>(null);
   const unlockHintTimerRef = useRef<number | null>(null);
   const doubleTapTimerRef = useRef<number | null>(null);
@@ -232,6 +251,7 @@ export function PlayerOverlay({
 
   const [osdVisible, setOsdVisible] = useState(true);
   const [activeDrawer, setActiveDrawer] = useState<ActiveDrawer>(null);
+  const [guideOpen, setGuideOpen] = useState(false);
   const [seekBadge, setSeekBadge] = useState<string | null>(null);
   const [gestureHud, setGestureHud] = useState<{ kind: 'brightness' | 'volume'; percent: number } | null>(null);
   const [seekRipple, setSeekRipple] = useState<{ side: 'left' | 'right'; label: string } | null>(null);
@@ -395,10 +415,14 @@ export function PlayerOverlay({
     setOsdVisible(true);
     if (osdTimerRef.current) window.clearTimeout(osdTimerRef.current);
     osdTimerRef.current = window.setTimeout(() => {
-      setActiveDrawer((drawer) => {
-        if (drawer !== null) return drawer;
-        setOsdVisible(false);
-        return null;
+      setGuideOpen((isGuideOpen) => {
+        if (isGuideOpen) return true;
+        setActiveDrawer((drawer) => {
+          if (drawer !== null) return drawer;
+          setOsdVisible(false);
+          return null;
+        });
+        return false;
       });
     }, 4000);
   }, [screenLocked]);
@@ -436,6 +460,11 @@ export function PlayerOverlay({
       window.clearTimeout(connectWatchdogRef.current);
       connectWatchdogRef.current = null;
     }
+    if (blankVideoWatchdogRef.current) {
+      window.clearTimeout(blankVideoWatchdogRef.current);
+      blankVideoWatchdogRef.current = null;
+    }
+    blankVideoRecoveryCountRef.current = 0;
     if (hlsRef.current) {
       try {
         hlsRef.current.stopLoad();
@@ -725,7 +754,25 @@ export function PlayerOverlay({
           setQualityOptions([{ levelIndex: -1, label: 'Auto' }, ...sorted]);
           setSelectedQuality(-1);
 
-          if (settings.autoResolution || settings.autoStreamSpeed || !settings.hdrStreaming) {
+          // Avoid HEVC/unsupported video codecs when the manifest also provides playable H.264 levels
+          // (prevents audio-only playback with a blank/white video surface on Firestick/WebView).
+          const supportedLevelIndices = data.levels
+            .map((lvl, idx) => ({ lvl, idx }))
+            .filter(({ lvl }) => isHlsVideoCodecSupported(lvl.videoCodec));
+          const hasUnsupportedLevel = supportedLevelIndices.length > 0 && supportedLevelIndices.length < data.levels.length;
+          if (hasUnsupportedLevel) {
+            const preferredH264 =
+              supportedLevelIndices.filter(({ lvl }) => /^avc/i.test(lvl.videoCodec ?? '')) ||
+              supportedLevelIndices;
+            const pool = preferredH264.length > 0 ? preferredH264 : supportedLevelIndices;
+            const bestPlayable = pool
+              .filter(({ lvl }) => (lvl.height || 0) <= adaptiveDecision.targetMaxHeight)
+              .sort((a, b) => (b.lvl.height || 0) - (a.lvl.height || 0))[0] ?? pool[0];
+            if (bestPlayable) {
+              hls.autoLevelCapping = bestPlayable.idx;
+              hls.startLevel = bestPlayable.idx;
+            }
+          } else if (settings.autoResolution || settings.autoStreamSpeed || !settings.hdrStreaming) {
             hls.autoLevelCapping = findHlsAutoLevelCap(
               data.levels,
               adaptiveDecision.targetMaxHeight
@@ -892,10 +939,68 @@ export function PlayerOverlay({
     const video = videoRef.current;
     if (!video) return;
 
+    const clearBlankVideoWatchdog = () => {
+      if (blankVideoWatchdogRef.current) {
+        window.clearTimeout(blankVideoWatchdogRef.current);
+        blankVideoWatchdogRef.current = null;
+      }
+    };
+
+    const armBlankVideoWatchdog = () => {
+      clearBlankVideoWatchdog();
+      if (video.videoWidth > 0 && video.videoHeight > 0) {
+        blankVideoRecoveryCountRef.current = 0;
+        return;
+      }
+      blankVideoWatchdogRef.current = window.setTimeout(() => {
+        const el = videoRef.current;
+        if (!el || el.paused || el.ended || streamError) return;
+        if (el.videoWidth > 0 && el.videoHeight > 0) {
+          blankVideoRecoveryCountRef.current = 0;
+          return;
+        }
+        // Audio is advancing, but no video frames decoded/composited yet — attempt automatic video recovery
+        const attempt = blankVideoRecoveryCountRef.current;
+        blankVideoRecoveryCountRef.current = attempt + 1;
+        const hls = hlsRef.current;
+
+        if (attempt === 0 && hls) {
+          const avcIdx = hls.levels.findIndex(
+            (lvl, idx) =>
+              idx !== hls.currentLevel &&
+              (!lvl.videoCodec || /^avc/i.test(lvl.videoCodec)) &&
+              isHlsVideoCodecSupported(lvl.videoCodec)
+          );
+          if (avcIdx >= 0) {
+            setStatusNote('Switching to compatible H.264 video track...');
+            hls.currentLevel = avcIdx;
+            hls.autoLevelCapping = avcIdx;
+          } else {
+            setStatusNote('Reinitializing hardware video surface...');
+            hls.recoverMediaError();
+          }
+          armBlankVideoWatchdog();
+        } else if (attempt === 1 && hls) {
+          setStatusNote('Recovering video decoder...');
+          hls.recoverMediaError();
+          armBlankVideoWatchdog();
+        } else if (attempt === 2) {
+          setStatusNote('Video codec unsupported in WebView — open in VLC or switch source.');
+        }
+      }, 3800);
+    };
+
     const onWaiting = () => setIsBuffering(true);
     const onPlaying = () => {
       setIsBuffering(false);
       setIsPlaying(true);
+      if (video.videoWidth > 0 && video.videoHeight > 0) {
+        clearBlankVideoWatchdog();
+        blankVideoRecoveryCountRef.current = 0;
+        setVideoDims({ width: video.videoWidth, height: video.videoHeight });
+      } else {
+        armBlankVideoWatchdog();
+      }
       if ('mediaSession' in navigator) {
         try {
           navigator.mediaSession.playbackState = 'playing';
@@ -925,6 +1030,7 @@ export function PlayerOverlay({
         return;
       }
 
+      clearBlankVideoWatchdog();
       setIsPlaying(false);
       persistProgressNow();
       if ('mediaSession' in navigator) {
@@ -940,11 +1046,15 @@ export function PlayerOverlay({
         setDuration(video.duration);
       }
       if (video.videoWidth > 0 && video.videoHeight > 0) {
+        clearBlankVideoWatchdog();
+        blankVideoRecoveryCountRef.current = 0;
         setVideoDims({ width: video.videoWidth, height: video.videoHeight });
       }
     };
     const onVideoResize = () => {
       if (video.videoWidth > 0 && video.videoHeight > 0) {
+        clearBlankVideoWatchdog();
+        blankVideoRecoveryCountRef.current = 0;
         setVideoDims({ width: video.videoWidth, height: video.videoHeight });
       }
     };
@@ -995,6 +1105,7 @@ export function PlayerOverlay({
     video.addEventListener('ended', onEnded);
 
     return () => {
+      clearBlankVideoWatchdog();
       video.removeEventListener('waiting', onWaiting);
       video.removeEventListener('playing', onPlaying);
       video.removeEventListener('canplay', onPlaying);
@@ -1455,8 +1566,18 @@ export function PlayerOverlay({
   // Full Fire TV Remote (Hardware + Native Bridge), Keyboard, Mouse & Voice Playback Controls
   useEffect(() => {
     const handleRemoteAction = (action: FireRemoteAction) => {
+      if (guideOpen) return;
       if (screenLocked && action !== 'BACK') return;
+      const wasOsdVisible = osdVisible;
       wakeOsd();
+
+      if (action === 'GUIDE') {
+        if (liveChannels.length > 0 && onSelectChannel) {
+          setActiveDrawer(null);
+          setGuideOpen(true);
+        }
+        return;
+      }
 
       if (action === 'BACK') {
         if (screenLocked) {
@@ -1466,6 +1587,7 @@ export function PlayerOverlay({
         }
         if (activeDrawer !== null) {
           setActiveDrawer(null);
+          requestAnimationFrame(() => playBtnRef.current?.focus({ preventScroll: true }));
         } else {
           handleExit();
         }
@@ -1478,7 +1600,20 @@ export function PlayerOverlay({
       }
 
       if (action === 'MENU') {
-        setActiveDrawer((prev) => (prev === null ? 'quality' : null));
+        setActiveDrawer((prev) => {
+          const next = prev === null ? 'quality' : null;
+          requestAnimationFrame(() => {
+            if (next !== null) {
+              const firstDrawerBtn = document.querySelector<HTMLElement>(
+                '[data-player-drawer="true"] button:not([disabled])'
+              );
+              firstDrawerBtn?.focus({ preventScroll: true });
+            } else {
+              playBtnRef.current?.focus({ preventScroll: true });
+            }
+          });
+          return next;
+        });
         return;
       }
 
@@ -1492,25 +1627,127 @@ export function PlayerOverlay({
         return;
       }
 
-      const movePlayerButtonFocus = (delta: -1 | 1) => {
-        const scope =
-          activeDrawer !== null
-            ? document.querySelector<HTMLElement>('[data-player-drawer="true"]')
-            : document.querySelector<HTMLElement>('[data-player-controls="true"]');
-        if (!scope) return;
-        const buttons = Array.from(scope.querySelectorAll<HTMLElement>('button:not([disabled])')).filter(
+      const getVisibleButtons = (selector: string): HTMLElement[] => {
+        const scope = document.querySelector<HTMLElement>(selector);
+        if (!scope) return [];
+        return Array.from(scope.querySelectorAll<HTMLElement>('button:not([disabled])')).filter(
           (el) => {
             const r = el.getBoundingClientRect();
             return r.width > 0 && r.height > 0;
           }
         );
-        if (buttons.length === 0) return;
+      };
+
+      const isPlayerButton = (el: HTMLElement | null): el is HTMLElement =>
+        Boolean(
+          el &&
+            el.tagName === 'BUTTON' &&
+            (el.closest('[data-player-error="true"]') ||
+              el.closest('[data-player-topbar="true"]') ||
+              el.closest('[data-player-drawer="true"]') ||
+              el.closest('[data-player-controls="true"]'))
+        );
+
+      const movePlayerHorizontalFocus = (delta: -1 | 1) => {
         const active = document.activeElement as HTMLElement | null;
+        let buttons: HTMLElement[] = [];
+
+        if (streamError) {
+          buttons = getVisibleButtons('[data-player-error="true"]');
+        } else if (active?.closest('[data-player-topbar="true"]')) {
+          buttons = getVisibleButtons('[data-player-topbar="true"]');
+        } else if (activeDrawer !== null) {
+          buttons = getVisibleButtons('[data-player-drawer="true"]');
+        } else {
+          buttons = getVisibleButtons('[data-player-controls="true"]');
+        }
+
+        if (buttons.length === 0) return;
         const idx = active ? buttons.indexOf(active) : -1;
         const nextIdx =
-          idx === -1 ? 0 : (idx + delta + buttons.length) % buttons.length;
-        buttons[nextIdx].focus();
+          idx === -1 ? 0 : Math.max(0, Math.min(buttons.length - 1, idx + delta));
+        buttons[nextIdx].focus({ preventScroll: true });
       };
+
+      const movePlayerVerticalFocus = (dir: 'UP' | 'DOWN') => {
+        if (streamError) {
+          const errButtons = getVisibleButtons('[data-player-error="true"]');
+          errButtons[0]?.focus({ preventScroll: true });
+          return;
+        }
+        const active = document.activeElement as HTMLElement | null;
+        const inTop = Boolean(active?.closest('[data-player-topbar="true"]'));
+        const inDrawer = Boolean(active?.closest('[data-player-drawer="true"]'));
+        const inControls = Boolean(active?.closest('[data-player-controls="true"]'));
+        const topButtons = getVisibleButtons('[data-player-topbar="true"]');
+        const drawerButtons = activeDrawer !== null ? getVisibleButtons('[data-player-drawer="true"]') : [];
+        const controlButtons = getVisibleButtons('[data-player-controls="true"]');
+
+        // First vertical press while OSD is hidden wakes controls and highlights Play/Pause
+        if (!wasOsdVisible && activeDrawer === null) {
+          (playBtnRef.current ?? controlButtons[0])?.focus({ preventScroll: true });
+          return;
+        }
+
+        if (!inTop && !inDrawer && !inControls) {
+          (playBtnRef.current ?? controlButtons[0] ?? topButtons[0])?.focus({ preventScroll: true });
+          return;
+        }
+
+        if (dir === 'UP') {
+          if (inDrawer) {
+            topButtons[0]?.focus({ preventScroll: true });
+          } else if (!inTop) {
+            if (drawerButtons.length > 0) {
+              drawerButtons[0].focus({ preventScroll: true });
+            } else {
+              topButtons[0]?.focus({ preventScroll: true });
+            }
+          }
+        } else {
+          if (inTop) {
+            if (drawerButtons.length > 0) {
+              drawerButtons[0].focus({ preventScroll: true });
+            } else {
+              (playBtnRef.current ?? controlButtons[0])?.focus({ preventScroll: true });
+            }
+          } else if (inDrawer) {
+            (playBtnRef.current ?? controlButtons[0])?.focus({ preventScroll: true });
+          }
+        }
+      };
+
+      if (action === 'SELECT') {
+        if (streamError) {
+          const active = document.activeElement as HTMLElement | null;
+          if (active && active.closest('[data-player-error="true"]') && active.tagName === 'BUTTON') {
+            active.click();
+          } else {
+            const errBtn = getVisibleButtons('[data-player-error="true"]')[0];
+            errBtn?.focus({ preventScroll: true });
+            errBtn?.click();
+          }
+          return;
+        }
+        if (!wasOsdVisible && activeDrawer === null) {
+          requestAnimationFrame(() => {
+            (playBtnRef.current ?? getVisibleButtons('[data-player-controls="true"]')[0])?.focus({
+              preventScroll: true,
+            });
+          });
+          return;
+        }
+        const active = document.activeElement as HTMLElement | null;
+        if (isPlayerButton(active)) {
+          active.click();
+        } else {
+          (playBtnRef.current ?? getVisibleButtons('[data-player-controls="true"]')[0])?.focus({
+            preventScroll: true,
+          });
+          togglePlayPause();
+        }
+        return;
+      }
 
       if (action === 'PLAY_PAUSE') {
         togglePlayPause();
@@ -1521,18 +1758,30 @@ export function PlayerOverlay({
         userPausedRef.current = true;
         videoRef.current?.pause();
       } else if (action === 'REWIND') {
-        seekBy(-10);
+        if (session.isLive && onChannelStep) {
+          onChannelStep(-1);
+        } else {
+          seekBy(-10);
+        }
       } else if (action === 'FAST_FORWARD') {
-        seekBy(10);
+        if (session.isLive && onChannelStep) {
+          onChannelStep(1);
+        } else {
+          seekBy(10);
+        }
+      } else if (action === 'UP') {
+        movePlayerVerticalFocus('UP');
+      } else if (action === 'DOWN') {
+        movePlayerVerticalFocus('DOWN');
       } else if (action === 'LEFT') {
-        if (activeDrawer !== null || session.isLive) {
-          movePlayerButtonFocus(-1);
+        if (streamError || activeDrawer !== null || session.isLive || wasOsdVisible) {
+          movePlayerHorizontalFocus(-1);
         } else {
           seekBy(-10);
         }
       } else if (action === 'RIGHT') {
-        if (activeDrawer !== null || session.isLive) {
-          movePlayerButtonFocus(1);
+        if (streamError || activeDrawer !== null || session.isLive || wasOsdVisible) {
+          movePlayerHorizontalFocus(1);
         } else {
           seekBy(10);
         }
@@ -1545,9 +1794,10 @@ export function PlayerOverlay({
     };
 
     const onKeyDown = (e: KeyboardEvent) => {
+      if (guideOpen) return;
       wakeOsd();
       const mapped = mapKeyboardEventToFireAction(e, false);
-      if (mapped && mapped !== 'UP' && mapped !== 'DOWN' && mapped !== 'SELECT') {
+      if (mapped) {
         e.preventDefault();
         handleRemoteAction(mapped);
         return;
@@ -1555,7 +1805,13 @@ export function PlayerOverlay({
 
       if (screenLocked) return;
 
-      if (e.key === 'k' || (e.key === ' ' && activeDrawer === null)) {
+      if (e.key === 'g' || e.key === 'G') {
+        if (liveChannels.length > 0 && onSelectChannel) {
+          e.preventDefault();
+          setActiveDrawer(null);
+          setGuideOpen(true);
+        }
+      } else if (e.key === 'k' || (e.key === ' ' && activeDrawer === null)) {
         const tag = (e.target as HTMLElement | null)?.tagName;
         if (e.key === ' ' && tag === 'BUTTON') return;
         e.preventDefault();
@@ -1586,6 +1842,7 @@ export function PlayerOverlay({
     };
 
     const onNativeRemoteKey = (evt: Event) => {
+      if (guideOpen) return;
       const action = (evt as CustomEvent<{ action?: FireRemoteAction }>).detail?.action;
       if (action) handleRemoteAction(action);
     };
@@ -1632,12 +1889,17 @@ export function PlayerOverlay({
   }, [
     activeDrawer,
     flashSeekBadge,
+    guideOpen,
     handleExit,
+    liveChannels.length,
     onActivateVoiceSearch,
     onChannelStep,
+    onSelectChannel,
+    osdVisible,
     screenLocked,
     seekBy,
     session.isLive,
+    streamError,
     togglePlayPause,
     wakeOsd,
   ]);
@@ -1653,12 +1915,12 @@ export function PlayerOverlay({
 
   const videoAspectClass =
     effectiveAspect === 'fill' || effectiveAspect === 'zoom'
-      ? 'h-full w-full object-cover'
+      ? 'h-full w-full max-h-full max-w-full object-cover object-center'
       : effectiveAspect === 'stretch'
-        ? 'h-full w-full object-fill'
+        ? 'h-full w-full max-h-full max-w-full object-fill'
         : effectiveAspect === '16:9'
-          ? 'mx-auto my-auto aspect-video max-h-full w-full object-cover'
-          : 'h-full w-full object-contain';
+          ? 'mx-auto my-auto aspect-video max-h-full max-w-full w-full object-contain object-center'
+          : 'h-full w-full max-h-full max-w-full object-contain object-center';
 
   const effectiveZoom = effectiveAspect === 'zoom' ? Math.max(1.16, pinchZoomScale) : pinchZoomScale;
 
@@ -1903,6 +2165,25 @@ export function PlayerOverlay({
             </button>
           )}
 
+          {liveChannels.length > 0 && onSelectChannel && (
+            <button
+              type="button"
+              onClick={() => {
+                setActiveDrawer(null);
+                setGuideOpen((open) => !open);
+              }}
+              aria-expanded={guideOpen}
+              className={`inline-flex h-12 cursor-pointer items-center gap-2 rounded-full border px-4 font-label text-xs font-semibold transition-colors sm:px-5 sm:text-sm ${
+                guideOpen
+                  ? 'border-primary bg-primary text-on-primary'
+                  : 'border-primary/60 bg-surface-container/90 text-on-surface hover:border-primary'
+              }`}
+            >
+              <ListVideo className="h-4 w-4 text-primary" aria-hidden="true" />
+              <span>TV Guide</span>
+            </button>
+          )}
+
           {session.nextEpisode && onPlayNextEpisode && (
             <button
               type="button"
@@ -2096,16 +2377,20 @@ export function PlayerOverlay({
         >
           <video
             ref={videoRef}
-            poster={session.image}
+            autoPlay
             playsInline
             muted={muted}
             preload="auto"
-            className={videoAspectClass}
-            style={{
-              transform: effectiveZoom > 1 ? `scale(${effectiveZoom})` : undefined,
-              filter: brightness < 0.99 ? `brightness(${brightness})` : undefined,
-            }}
+            className={`${videoAspectClass} bg-black`}
+            style={effectiveZoom > 1 ? { transform: `scale(${effectiveZoom})` } : undefined}
           />
+          {brightness < 0.99 && (
+            <div
+              className="pointer-events-none absolute inset-0 bg-black"
+              style={{ opacity: Math.max(0, Math.min(0.85, 1 - brightness)) }}
+              aria-hidden="true"
+            />
+          )}
 
           {isBuffering && !streamError && (
             <div className="pointer-events-none absolute inset-0 z-20 flex flex-col items-center justify-center gap-3">
@@ -2229,6 +2514,19 @@ export function PlayerOverlay({
             </div>
           )}
         </div>
+
+        {guideOpen && liveChannels.length > 0 && onSelectChannel && (
+          <InPlayerTvGuide
+            channels={liveChannels}
+            currentMediaId={session.mediaId}
+            isTvMode={layout.isTvMode}
+            onSelectChannel={onSelectChannel}
+            onClose={() => {
+              setGuideOpen(false);
+              requestAnimationFrame(() => playBtnRef.current?.focus());
+            }}
+          />
+        )}
       </div>
     );
   }
@@ -2240,7 +2538,7 @@ export function PlayerOverlay({
       aria-modal="true"
       aria-label={`Playing ${session.title}`}
       onMouseMove={!layout.isTouchDevice ? wakeOsd : undefined}
-      className="fixed inset-0 z-50 flex flex-col justify-between bg-black text-on-surface select-none"
+      className="fixed inset-0 z-50 flex h-[100dvh] w-[100vw] max-h-[100dvh] max-w-[100vw] flex-col justify-between overflow-hidden bg-black text-on-surface select-none"
     >
       {/* Hardware-Accelerated Video Surface + Touch Gesture Capture Layer */}
       <div
@@ -2248,6 +2546,10 @@ export function PlayerOverlay({
         onTouchMove={handleSurfaceTouchMove}
         onTouchEnd={handleSurfaceTouchEnd}
         onClick={() => {
+          if (guideOpen) {
+            setGuideOpen(false);
+            return;
+          }
           if (!layout.isTouchDevice) {
             if (screenLocked) {
               wakeOsd();
@@ -2256,20 +2558,26 @@ export function PlayerOverlay({
             }
           }
         }}
-        className="absolute inset-0 flex items-center justify-center overflow-hidden bg-black touch-none"
+        className={`absolute inset-0 flex h-full w-full items-center justify-center overflow-hidden bg-black touch-none transition-[padding] duration-200 ${
+          guideOpen ? 'pb-[72dvh] sm:pb-0 sm:pr-[440px] lg:pr-[520px]' : ''
+        }`}
       >
         <video
           ref={videoRef}
-          poster={session.image}
+          autoPlay
           playsInline
           muted={muted}
           preload="auto"
-          className={videoAspectClass}
-          style={{
-            transform: effectiveZoom > 1 ? `scale(${effectiveZoom})` : undefined,
-            filter: brightness < 0.99 ? `brightness(${brightness})` : undefined,
-          }}
+          className={`${videoAspectClass} bg-black`}
+          style={effectiveZoom > 1 ? { transform: `scale(${effectiveZoom})` } : undefined}
         />
+        {brightness < 0.99 && (
+          <div
+            className="pointer-events-none absolute inset-0 bg-black"
+            style={{ opacity: Math.max(0, Math.min(0.85, 1 - brightness)) }}
+            aria-hidden="true"
+          />
+        )}
         <div
           className={`pointer-events-none absolute inset-0 bg-gradient-to-t from-surface/95 via-surface/25 to-surface/80 transition-opacity duration-200 ${
             (osdVisible && !screenLocked) || Boolean(streamError) ? 'opacity-100' : 'opacity-0'
@@ -2359,7 +2667,10 @@ export function PlayerOverlay({
               Stream Unavailable
             </h2>
             <p className="font-body text-base text-on-surface-variant sm:text-lg">{streamError}</p>
-            <div className="flex flex-wrap items-center justify-center gap-3 pt-2">
+            <div
+              data-player-error="true"
+              className="flex flex-wrap items-center justify-center gap-3 pt-2"
+            >
               <button
                 ref={retryBtnRef}
                 type="button"
@@ -2496,42 +2807,59 @@ export function PlayerOverlay({
 
       {/* Top OSD Bar with Safe Edge Insets */}
       <div
+        data-player-topbar="true"
         style={{
-          paddingTop: 'calc(var(--safe-top) + 16px)',
-          paddingLeft: 'calc(var(--safe-left) + 20px)',
-          paddingRight: 'calc(var(--safe-right) + 20px)',
+          paddingTop: 'calc(var(--safe-top) + 12px)',
+          paddingLeft: 'calc(var(--safe-left) + 16px)',
+          paddingRight: 'calc(var(--safe-right) + 16px)',
         }}
-        className={`relative z-20 flex items-center justify-between gap-3 pb-4 transition-opacity duration-200 lg:px-20 lg:py-10 ${
-          osdVisible && !screenLocked ? 'opacity-100' : 'pointer-events-none opacity-0'
+        className={`relative z-20 flex items-center justify-between gap-3 pb-3 transition-opacity duration-200 lg:px-10 lg:py-6 ${
+          osdVisible && !screenLocked && !guideOpen ? 'opacity-100' : 'pointer-events-none opacity-0'
         }`}
       >
-        <button
-          type="button"
-          onClick={handleExit}
-          className="inline-flex min-h-[48px] cursor-pointer items-center gap-2 rounded-full border border-outline bg-surface-container/90 px-5 py-2.5 font-body text-base font-semibold text-on-surface backdrop-blur-md transition-transform duration-150 hover:scale-105 focus:outline-none focus-visible:ring-2 focus-visible:ring-primary sm:px-6 sm:text-lg"
-        >
-          <ArrowLeft className="h-5 w-5" aria-hidden="true" />
-          <span>Back</span>
-        </button>
+        <div className="flex items-center gap-2.5">
+          <button
+            type="button"
+            onClick={handleExit}
+            className="inline-flex min-h-[44px] cursor-pointer items-center gap-2 rounded-full border border-outline bg-surface-container/90 px-4 py-2 font-body text-sm font-semibold text-on-surface backdrop-blur-md transition-transform duration-150 hover:scale-105 sm:px-5 sm:text-base"
+          >
+            <ArrowLeft className="h-4 w-4 sm:h-5 sm:w-5" aria-hidden="true" />
+            <span>Back</span>
+          </button>
+
+          {liveChannels.length > 0 && onSelectChannel && (
+            <button
+              type="button"
+              onClick={() => {
+                setActiveDrawer(null);
+                setGuideOpen(true);
+              }}
+              className="inline-flex min-h-[44px] cursor-pointer items-center gap-2 rounded-full border border-primary/60 bg-surface-container/90 px-4 py-2 font-body text-sm font-semibold text-on-surface backdrop-blur-md transition-transform duration-150 hover:scale-105 hover:border-primary sm:px-5 sm:text-base"
+            >
+              <ListVideo className="h-4 w-4 text-primary sm:h-5 sm:w-5" aria-hidden="true" />
+              <span>TV Guide</span>
+            </button>
+          )}
+        </div>
 
         <div className="flex flex-wrap items-center justify-end gap-2 sm:gap-3">
           {sleepTimerRemainingSec !== null && sleepTimerRemainingSec > 0 && (
             <button
               type="button"
               onClick={() => setActiveDrawer((d) => (d === 'sleep' ? null : 'sleep'))}
-              className="inline-flex min-h-[36px] cursor-pointer items-center gap-1.5 rounded-full border border-primary/60 bg-primary/15 px-3 py-1 font-label text-xs font-semibold text-primary tabular-nums hover:bg-primary/25 focus:outline-none focus-visible:ring-2 focus-visible:ring-primary sm:text-sm"
+              className="inline-flex min-h-[36px] cursor-pointer items-center gap-1.5 rounded-full border border-primary/60 bg-primary/15 px-3 py-1 font-label text-xs font-semibold text-primary tabular-nums hover:bg-primary/25 sm:text-sm"
             >
               <Moon className="h-3.5 w-3.5" aria-hidden="true" />
               <span>{formatSleepCountdown(sleepTimerRemainingSec, true)}</span>
             </button>
           )}
           {session.isLive && (
-            <span className="inline-flex items-center gap-2 rounded-full border border-outline bg-surface-container/90 px-3.5 py-1.5 font-label text-xs font-semibold text-on-surface sm:text-sm">
+            <span className="inline-flex items-center gap-2 rounded-full border border-outline bg-surface-container/90 px-3 py-1 font-label text-xs font-semibold text-on-surface sm:text-sm">
               <span className="h-2.5 w-2.5 rounded-full bg-live" aria-hidden="true" />
               LIVE
             </span>
           )}
-          <span className="rounded-md border border-outline bg-surface-container-high/90 px-3 py-1.5 font-label text-xs font-semibold text-primary tabular-nums sm:text-sm">
+          <span className="rounded-md border border-outline bg-surface-container-high/90 px-2.5 py-1 font-label text-xs font-semibold text-primary tabular-nums sm:text-sm">
             {activeRenditionLabel} · {networkProfile.mbps.toFixed(1)} Mbps
             {networkProfile.isMetered ? ' · Cell' : ''}
           </span>
@@ -2539,7 +2867,7 @@ export function PlayerOverlay({
             <button
               type="button"
               onClick={handleSwitchSource}
-              className="min-h-[44px] cursor-pointer rounded-full border border-outline bg-surface-container/90 px-3.5 py-1.5 font-label text-xs font-semibold text-on-surface-variant hover:border-primary hover:text-on-surface focus:outline-none focus-visible:ring-2 focus-visible:ring-primary sm:px-4 sm:text-sm"
+              className="min-h-[40px] cursor-pointer rounded-full border border-outline bg-surface-container/90 px-3.5 py-1.5 font-label text-xs font-semibold text-on-surface-variant hover:border-primary hover:text-on-surface sm:px-4 sm:text-sm"
             >
               Source {sourceIndex + 1}/{session.sources.length}
             </button>
@@ -2550,16 +2878,31 @@ export function PlayerOverlay({
       {/* Bottom OSD Controls + Track Drawers with Safe Edge Insets */}
       <div
         style={{
-          paddingBottom: 'calc(var(--safe-bottom) + 18px)',
-          paddingLeft: 'calc(var(--safe-left) + 20px)',
-          paddingRight: 'calc(var(--safe-right) + 20px)',
+          paddingBottom: 'calc(var(--safe-bottom) + 14px)',
+          paddingLeft: 'calc(var(--safe-left) + 16px)',
+          paddingRight: 'calc(var(--safe-right) + 16px)',
         }}
-        className={`relative z-20 flex flex-col gap-3.5 pt-4 transition-opacity duration-200 lg:px-20 lg:py-10 ${
-          osdVisible && !screenLocked ? 'opacity-100' : 'pointer-events-none opacity-0'
+        className={`relative z-20 flex flex-col gap-3 pt-3 transition-opacity duration-200 lg:px-10 lg:py-6 ${
+          osdVisible && !screenLocked && !guideOpen ? 'opacity-100' : 'pointer-events-none opacity-0'
         }`}
       >
         {controlsPanelContent}
       </div>
+
+      {/* Picture-Behind-Guide Live TV Guide Overlay (browse while current stream keeps playing) */}
+      {guideOpen && liveChannels.length > 0 && onSelectChannel && (
+        <InPlayerTvGuide
+          channels={liveChannels}
+          currentMediaId={session.mediaId}
+          isTvMode={layout.isTvMode}
+          onSelectChannel={onSelectChannel}
+          onClose={() => {
+            setGuideOpen(false);
+            wakeOsd();
+            requestAnimationFrame(() => playBtnRef.current?.focus());
+          }}
+        />
+      )}
     </div>
   );
 }

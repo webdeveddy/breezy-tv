@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Android 12+ Native SplashScreen API using pure vector stacked-B mark on obsidian -->
+    <style name="AppTheme.NoActionBarLaunch" parent="AppTheme.NoActionBar">
+        <item name="android:windowBackground">@color/breezy_obsidian</item>
+        <item name="android:windowSplashScreenBackground">#0B0D12</item>
+        <item name="android:windowSplashScreenAnimatedIcon">@drawable/splash_vector_logo</item>
+        <item name="android:windowSplashScreenIconBackgroundColor">#0B0D12</item>
+    </style>
+</resources>

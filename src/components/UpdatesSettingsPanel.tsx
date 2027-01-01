@@ -5,9 +5,11 @@ import {
   Download,
   FileCode2,
   GitBranch,
+  HardDrive,
   Package,
   RefreshCw,
   ShieldCheck,
+  Trash2,
   XCircle,
 } from 'lucide-react';
 import {
@@ -20,16 +22,23 @@ import {
   type UpdateCheckSummary,
   type UpdateProgressEvent,
 } from '../services/githubUpdaterClient';
+import {
+  clearImageAndEpgCaches,
+  measureAppCacheUsage,
+  type AppCacheFootprint,
+} from '../services/storageCacheManager';
 
 interface UpdatesSettingsPanelProps {
   /** Only set true when user explicitly clicked "Check for Updates" from Settings -> General */
   triggerManualCheckNonce?: number;
   onUpdateCommitted?: (message: string) => void;
+  onCacheCleared?: () => void;
 }
 
 export function UpdatesSettingsPanel({
   triggerManualCheckNonce = 0,
   onUpdateCommitted,
+  onCacheCleared,
 }: UpdatesSettingsPanelProps) {
   const [manifest, setManifest] = useState<LocalManifest | null>(null);
   const [checking, setChecking] = useState(false);
@@ -37,6 +46,9 @@ export function UpdatesSettingsPanel({
   const [summary, setSummary] = useState<UpdateCheckSummary | null>(null);
   const [progress, setProgress] = useState<UpdateProgressEvent | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [cacheFootprint, setCacheFootprint] = useState<AppCacheFootprint | null>(null);
+  const [clearingCache, setClearingCache] = useState(false);
+  const [cacheJustCleared, setCacheJustCleared] = useState(false);
 
   const installAbortRef = useRef<AbortController | null>(null);
   const lastHandledNonceRef = useRef<number>(0);
@@ -51,10 +63,28 @@ export function UpdatesSettingsPanel({
       .catch(() => {
         // Non-fatal if manifest hasn't been created yet
       });
+    measureAppCacheUsage()
+      .then((footprint) => {
+        if (active) setCacheFootprint(footprint);
+      })
+      .catch(() => {});
     return () => {
       active = false;
     };
   }, []);
+
+  const handleClearImageAndEpgCache = useCallback(async () => {
+    setClearingCache(true);
+    setCacheJustCleared(false);
+    try {
+      const next = await clearImageAndEpgCaches();
+      setCacheFootprint(next);
+      setCacheJustCleared(true);
+      onCacheCleared?.();
+    } finally {
+      setClearingCache(false);
+    }
+  }, [onCacheCleared]);
 
   const handleManualCheck = useCallback(async () => {
     setChecking(true);
@@ -426,6 +456,54 @@ export function UpdatesSettingsPanel({
           </button>
         </section>
       )}
+
+      {/* Firestick Storage & Disk Cache Cap Manager */}
+      <section
+        aria-label="Storage and Cache Management"
+        className="flex flex-col justify-between gap-5 rounded-2xl border border-outline bg-surface-container p-6 sm:flex-row sm:items-center lg:p-7"
+      >
+        <div className="flex flex-col gap-1.5">
+          <div className="flex flex-wrap items-center gap-2.5">
+            <HardDrive className="h-5 w-5 text-primary" aria-hidden="true" />
+            <h3 className="font-headline text-[22px] font-bold text-on-surface">
+              Storage &amp; Disk Cache
+            </h3>
+            <span className="rounded-full border border-primary/40 bg-primary/15 px-3 py-0.5 font-label text-xs font-bold text-primary tabular-nums">
+              Cache: {cacheFootprint ? cacheFootprint.formattedTotal : 'Measuring...'}
+            </span>
+          </div>
+          <p className="font-body text-sm text-on-surface-variant tabular-nums">
+            Channel Logo LRU Cap: <strong className="text-on-surface">25 MB</strong> · EPG
+            Auto-Purge: <strong className="text-on-surface">Expired &gt; 2 hours</strong>
+            {cacheFootprint
+              ? ` · Images ${cacheFootprint.formattedImageCache} · Guide ${cacheFootprint.formattedEpgCache}`
+              : ''}
+          </p>
+          <p className="font-body text-xs text-on-surface-variant">
+            Clears cached channel logos and guide data to reclaim Firestick storage without removing your settings or custom servers.
+          </p>
+        </div>
+
+        <button
+          type="button"
+          disabled={clearingCache}
+          onClick={handleClearImageAndEpgCache}
+          className="inline-flex min-h-[48px] shrink-0 cursor-pointer items-center justify-center gap-2 rounded-full border border-outline bg-surface-container-low px-6 py-3 font-label text-sm font-semibold text-on-surface transition-colors hover:border-primary focus:outline-none disabled:opacity-60 sm:text-base whitespace-nowrap"
+        >
+          {cacheJustCleared ? (
+            <CheckCircle2 className="h-4 w-4 text-accent-teal" aria-hidden="true" />
+          ) : (
+            <Trash2 className="h-4 w-4 text-primary" aria-hidden="true" />
+          )}
+          <span>
+            {clearingCache
+              ? 'Clearing Cache...'
+              : cacheJustCleared
+                ? `Cleared (Cache: ${cacheFootprint?.formattedTotal ?? '0.0 MB'})`
+                : `Clear Image & EPG Cache (${cacheFootprint ? cacheFootprint.formattedTotal : '0.0 MB'})`}
+          </span>
+        </button>
+      </section>
     </div>
   );
 }

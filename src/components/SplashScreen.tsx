@@ -7,12 +7,11 @@ interface SplashScreenProps {
 }
 
 /**
- * Ultra-fast Breezy TV launch screen showcasing the stacked-play-button B mark.
- * Dismisses quickly once channels hydrate (max ~520ms) or immediately on any click/key press.
+ * Ultra-fast Breezy TV launch screen rendering the lightweight vector stacked-B mark
+ * centered on #0B0D12 dark obsidian with zero heavy PNG bitmaps.
  */
 export function SplashScreen({ ready = false, onDismiss }: SplashScreenProps) {
   const [fading, setFading] = useState(false);
-  const [imgFailed, setImgFailed] = useState(false);
 
   useEffect(() => {
     const prefersReduced =
@@ -32,10 +31,12 @@ export function SplashScreen({ ready = false, onDismiss }: SplashScreenProps) {
     };
 
     window.addEventListener('keydown', handleSkip, { once: true });
+    window.addEventListener('breezy-remote-key', handleSkip, { once: true });
     return () => {
       window.clearTimeout(fadeTimer);
       window.clearTimeout(doneTimer);
       window.removeEventListener('keydown', handleSkip);
+      window.removeEventListener('breezy-remote-key', handleSkip);
     };
   }, [onDismiss, ready]);
 
@@ -58,20 +59,10 @@ export function SplashScreen({ ready = false, onDismiss }: SplashScreenProps) {
       />
 
       <div className="relative flex flex-col items-center gap-6">
-        {!imgFailed ? (
-          <img
-            src="/assets/aistudio/image_d6c1d1d7.png"
-            alt="Breezy TV"
-            referrerPolicy="no-referrer"
-            onError={() => setImgFailed(true)}
-            className="h-52 w-52 rounded-3xl object-contain shadow-[0_24px_80px_rgba(0,212,255,0.22)] sm:h-60 sm:w-60"
-          />
-        ) : (
-          <div className="flex flex-col items-center gap-5">
-            <BreezyBrandMark size="xl" />
-            <BreezyWordmark size="lg" />
-          </div>
-        )}
+        <div className="flex flex-col items-center gap-5">
+          <BreezyBrandMark size="xl" />
+          <BreezyWordmark size="lg" />
+        </div>
 
         <div className="flex flex-col items-center gap-2">
           <div className="h-1.5 w-44 overflow-hidden rounded-full bg-[#181C26]">

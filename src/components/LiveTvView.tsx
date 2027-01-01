@@ -799,11 +799,11 @@ export function LiveTvView({
               </span>
             </div>
 
-            <h1 className="font-display text-[30px] font-bold leading-tight text-on-surface text-balance lg:text-[38px]">
+            <h1 className="line-clamp-1 font-display text-[30px] font-bold leading-tight text-on-surface lg:text-[38px]">
               {previewTitle}
             </h1>
 
-            <p className="line-clamp-2 font-body text-lg leading-relaxed text-on-surface-variant text-pretty">
+            <p className="line-clamp-2 min-h-[3.2rem] font-body text-lg leading-relaxed text-on-surface-variant text-pretty">
               {previewDesc}
             </p>
           </div>
@@ -982,10 +982,10 @@ export function LiveTvView({
                           onWatchLive(ch);
                         }
                       }}
-                      className={`flex cursor-pointer flex-col justify-between gap-2 rounded-2xl p-4 text-left transition-transform duration-150 focus:outline-none focus-visible:ring-[3px] focus-visible:ring-primary ${spanClass} ${
+                      className={`flex cursor-pointer flex-col justify-between gap-2 rounded-2xl border p-4 text-left transition-transform duration-150 focus:scale-[1.02] focus:outline-none ${spanClass} ${
                         isActiveSlot
-                          ? 'scale-[1.02] bg-surface-container ring-[3px] ring-primary tv-focus-card'
-                          : 'border border-outline bg-surface-container-low hover:border-primary/70 hover:bg-surface-container'
+                          ? 'border-primary/80 bg-surface-container'
+                          : 'border-outline bg-surface-container-low hover:border-primary/70 hover:bg-surface-container'
                       }`}
                     >
                       <div className="flex items-center justify-between gap-2 font-label text-xs font-semibold tabular-nums">

@@ -145,6 +145,12 @@ export function clearAppCaches(): void {
     if (typeof indexedDB !== 'undefined') {
       indexedDB.deleteDatabase(CACHE_DB_NAME);
     }
+    if (typeof window !== 'undefined' && 'caches' in window) {
+      caches.keys().then((names) => {
+        names.forEach((n) => void caches.delete(n));
+      }).catch(() => {});
+    }
+    window.BreezyFireRemote?.clearNativeCache?.();
   } catch {
     // Ignore storage errors
   }

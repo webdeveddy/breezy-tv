@@ -53,139 +53,151 @@ export const NavigationRail = memo(function NavigationRail({
   const isTv = layout.isTvMode;
 
   return (
-    <aside
-      aria-label="Primary Adaptive Navigation"
-      data-tv-zone="rail"
-      className={`group z-30 flex shrink-0 flex-col justify-between rounded-2xl border border-outline bg-surface-container-low/90 shadow-2xl backdrop-blur-xl transition-[width] duration-200 ease-[cubic-bezier(0.2,0,0,1)] ${
+    <div
+      className={`relative z-40 shrink-0 ${
         isTv
-          ? `tv-rail sticky top-[2.5vh] max-h-[95vh] self-start overflow-y-auto px-2.5 py-3 ${
-              pinned ? 'w-52' : 'w-16 focus-within:w-52 hover:w-52'
-            }`
-          : `self-stretch px-3 py-6 ${
-              pinned
-                ? 'w-64'
-                : isCompactRail
-                  ? 'w-20 focus-within:w-60'
-                  : 'w-20 hover:w-64 focus-within:w-64'
-            }`
+          ? pinned
+            ? 'w-52'
+            : 'w-16'
+          : pinned
+            ? 'w-64'
+            : 'w-20'
       }`}
     >
-      <div className={isTv ? 'flex flex-col gap-3' : 'flex flex-col gap-6'}>
-        {/* Brand Lockup */}
-        <button
-          type="button"
-          onClick={() => onNavigate('home')}
-          className={`flex cursor-pointer items-center overflow-hidden rounded-xl px-1 py-1 text-left focus:outline-none focus-visible:ring-[3px] focus-visible:ring-primary ${
-            isTv ? 'min-h-[2.5rem] gap-2.5' : 'min-h-[48px] gap-3.5'
-          }`}
-        >
-          <BreezyBrandMark size={isTv ? 'sm' : 'md'} />
-          <BreezyWordmark
-            size={isTv ? 'sm' : 'md'}
-            className={`transition-opacity duration-200 ${
-              pinned
-                ? 'opacity-100'
-                : 'opacity-0 group-hover:opacity-100 group-focus-within:opacity-100'
+      <aside
+        aria-label="Primary Adaptive Navigation"
+        data-tv-zone="rail"
+        className={`group flex flex-col justify-between rounded-2xl border border-outline bg-surface-container-low/95 shadow-2xl backdrop-blur-xl transition-[width] duration-150 ease-[cubic-bezier(0.2,0,0,1)] ${
+          isTv
+            ? `tv-rail fixed top-[2.5vh] max-h-[95vh] overflow-y-auto px-2.5 py-3 ${
+                pinned ? 'w-52' : 'w-16 focus-within:w-52 hover:w-52'
+              }`
+            : `sticky top-5 min-h-[calc(100vh-3rem)] px-3 py-6 ${
+                pinned
+                  ? 'w-64'
+                  : isCompactRail
+                    ? 'w-20 focus-within:w-60'
+                    : 'w-20 hover:w-64 focus-within:w-64'
+              }`
+        }`}
+      >
+        <div className={isTv ? 'flex flex-col gap-3' : 'flex flex-col gap-6'}>
+          {/* Brand Lockup */}
+          <button
+            type="button"
+            onClick={() => onNavigate('home')}
+            className={`flex cursor-pointer items-center overflow-hidden rounded-xl px-1 py-1 text-left focus:outline-none ${
+              isTv ? 'min-h-[2.5rem] gap-2.5' : 'min-h-[48px] gap-3.5'
             }`}
-          />
-        </button>
+          >
+            <BreezyBrandMark size={isTv ? 'sm' : 'md'} />
+            <BreezyWordmark
+              size={isTv ? 'sm' : 'md'}
+              className={`transition-opacity duration-150 ${
+                pinned
+                  ? 'opacity-100'
+                  : 'opacity-0 group-hover:opacity-100 group-focus-within:opacity-100'
+              }`}
+            />
+          </button>
 
-        {/* Primary Nav Items */}
-        <nav aria-label="Main sections" className={isTv ? 'flex flex-col gap-1' : 'flex flex-col gap-2'}>
-          {PRIMARY_ITEMS.map(({ id, label, icon: Icon }) => {
-            const isActive = effectiveActive === id;
-            return (
-              <button
-                key={id}
-                type="button"
-                aria-current={isActive ? 'page' : undefined}
-                onClick={() => onNavigate(id)}
-                className={`flex cursor-pointer items-center overflow-hidden rounded-xl text-left transition-all duration-150 focus:outline-none focus-visible:ring-[3px] focus-visible:ring-primary ${
-                  isTv ? 'min-h-[2.5rem] gap-3 px-2.5 py-2' : 'min-h-[48px] gap-4 px-3.5 py-3'
-                } ${
-                  isActive
-                    ? 'bg-primary text-on-primary shadow-lg'
-                    : 'text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface focus:bg-surface-container-high focus:text-on-surface'
-                }`}
-              >
-                <Icon
-                  className={isTv ? 'h-5 w-5 shrink-0' : 'h-6 w-6 shrink-0'}
-                  strokeWidth={isActive ? 2.4 : 2}
-                  aria-hidden="true"
-                />
-                <span
-                  className={`font-body font-semibold whitespace-nowrap transition-opacity duration-200 ${
-                    isTv ? 'text-[0.95rem]' : 'text-[18px]'
+          {/* Primary Nav Items */}
+          <nav aria-label="Main sections" className={isTv ? 'flex flex-col gap-1' : 'flex flex-col gap-2'}>
+            {PRIMARY_ITEMS.map(({ id, label, icon: Icon }) => {
+              const isActive = effectiveActive === id;
+              return (
+                <button
+                  key={id}
+                  type="button"
+                  aria-current={isActive ? 'page' : undefined}
+                  onClick={() => onNavigate(id)}
+                  className={`flex cursor-pointer items-center overflow-hidden rounded-xl text-left transition-colors duration-150 focus:outline-none ${
+                    isTv ? 'min-h-[2.5rem] gap-3 px-2.5 py-2' : 'min-h-[48px] gap-4 px-3.5 py-3'
                   } ${
-                    pinned
-                      ? 'opacity-100'
-                      : 'opacity-0 group-hover:opacity-100 group-focus-within:opacity-100'
+                    isActive
+                      ? 'bg-primary text-on-primary shadow-lg'
+                      : 'text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface'
                   }`}
                 >
-                  {label}
-                </span>
-              </button>
-            );
-          })}
-        </nav>
-      </div>
+                  <Icon
+                    className={isTv ? 'h-5 w-5 shrink-0' : 'h-6 w-6 shrink-0'}
+                    strokeWidth={isActive ? 2.4 : 2}
+                    aria-hidden="true"
+                  />
+                  <span
+                    className={`font-body font-semibold whitespace-nowrap transition-opacity duration-150 ${
+                      isTv ? 'text-[0.95rem]' : 'text-[18px]'
+                    } ${
+                      pinned
+                        ? 'opacity-100'
+                        : 'opacity-0 group-hover:opacity-100 group-focus-within:opacity-100'
+                    }`}
+                  >
+                    {label}
+                  </span>
+                </button>
+              );
+            })}
+          </nav>
+        </div>
 
-      {/* Bottom Controls */}
-      <div className={isTv ? 'mt-2 flex flex-col gap-1 border-t border-outline/60 pt-2.5' : 'flex flex-col gap-2 pt-6'}>
-        <button
-          type="button"
-          onClick={onTogglePin}
-          aria-pressed={pinned}
-          aria-label={pinned ? 'Collapse navigation rail' : 'Keep navigation rail open'}
-          className={`flex cursor-pointer items-center overflow-hidden rounded-xl text-left text-on-surface-variant transition-colors duration-150 hover:bg-surface-container-high hover:text-on-surface focus:bg-surface-container-high focus:text-on-surface focus:outline-none focus-visible:ring-[3px] focus-visible:ring-primary ${
-            isTv ? 'min-h-[2.4rem] gap-3 px-2.5 py-1.5' : 'min-h-[48px] gap-4 px-3.5 py-3'
-          }`}
-        >
-          {pinned ? (
-            <PanelLeftClose className={isTv ? 'h-5 w-5 shrink-0 text-primary' : 'h-6 w-6 shrink-0 text-primary'} aria-hidden="true" />
-          ) : (
-            <PanelLeftOpen className={isTv ? 'h-5 w-5 shrink-0' : 'h-6 w-6 shrink-0'} aria-hidden="true" />
-          )}
-          <span
-            className={`font-body font-medium whitespace-nowrap transition-opacity duration-200 ${
-              isTv ? 'text-[0.9rem]' : 'text-[17px]'
-            } ${
-              pinned
-                ? 'opacity-100'
-                : 'opacity-0 group-hover:opacity-100 group-focus-within:opacity-100'
+        {/* Bottom Controls */}
+        <div className={isTv ? 'mt-2 flex flex-col gap-1 border-t border-outline/60 pt-2.5' : 'flex flex-col gap-2 pt-6'}>
+          <button
+            type="button"
+            onClick={onTogglePin}
+            aria-pressed={pinned}
+            aria-label={pinned ? 'Collapse navigation rail' : 'Keep navigation rail open'}
+            className={`flex cursor-pointer items-center overflow-hidden rounded-xl text-left text-on-surface-variant transition-colors duration-150 hover:bg-surface-container-high hover:text-on-surface focus:outline-none ${
+              isTv ? 'min-h-[2.4rem] gap-3 px-2.5 py-1.5' : 'min-h-[48px] gap-4 px-3.5 py-3'
             }`}
           >
-            {pinned ? 'Collapse' : 'Keep Open'}
-          </span>
-        </button>
+            {pinned ? (
+              <PanelLeftClose className={isTv ? 'h-5 w-5 shrink-0 text-primary' : 'h-6 w-6 shrink-0 text-primary'} aria-hidden="true" />
+            ) : (
+              <PanelLeftOpen className={isTv ? 'h-5 w-5 shrink-0' : 'h-6 w-6 shrink-0'} aria-hidden="true" />
+            )}
+            <span
+              className={`font-body font-medium whitespace-nowrap transition-opacity duration-150 ${
+                isTv ? 'text-[0.9rem]' : 'text-[17px]'
+              } ${
+                pinned
+                  ? 'opacity-100'
+                  : 'opacity-0 group-hover:opacity-100 group-focus-within:opacity-100'
+              }`}
+            >
+              {pinned ? 'Collapse' : 'Keep Open'}
+            </span>
+          </button>
 
-        <button
-          type="button"
-          aria-current={effectiveActive === 'settings' ? 'page' : undefined}
-          onClick={() => onNavigate('settings')}
-          className={`flex cursor-pointer items-center overflow-hidden rounded-xl text-left transition-all duration-150 focus:outline-none focus-visible:ring-[3px] focus-visible:ring-primary ${
-            isTv ? 'min-h-[2.4rem] gap-3 px-2.5 py-1.5' : 'min-h-[48px] gap-4 px-3.5 py-3'
-          } ${
-            effectiveActive === 'settings'
-              ? 'bg-primary text-on-primary shadow-lg'
-              : 'text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface focus:bg-surface-container-high focus:text-on-surface'
-          }`}
-        >
-          <Settings className={isTv ? 'h-5 w-5 shrink-0' : 'h-6 w-6 shrink-0'} aria-hidden="true" />
-          <span
-            className={`font-body font-semibold whitespace-nowrap transition-opacity duration-200 ${
-              isTv ? 'text-[0.95rem]' : 'text-[18px]'
+          <button
+            type="button"
+            aria-current={effectiveActive === 'settings' ? 'page' : undefined}
+            onClick={() => onNavigate('settings')}
+            className={`flex cursor-pointer items-center overflow-hidden rounded-xl text-left transition-colors duration-150 focus:outline-none ${
+              isTv ? 'min-h-[2.4rem] gap-3 px-2.5 py-1.5' : 'min-h-[48px] gap-4 px-3.5 py-3'
             } ${
-              pinned
-                ? 'opacity-100'
-                : 'opacity-0 group-hover:opacity-100 group-focus-within:opacity-100'
+              effectiveActive === 'settings'
+                ? 'bg-primary text-on-primary shadow-lg'
+                : 'text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface'
             }`}
           >
-            Settings
-          </span>
-        </button>
-      </div>
-    </aside>
+            <Settings className={isTv ? 'h-5 w-5 shrink-0' : 'h-6 w-6 shrink-0'} aria-hidden="true" />
+            <span
+              className={`font-body font-semibold whitespace-nowrap transition-opacity duration-150 ${
+                isTv ? 'text-[0.95rem]' : 'text-[18px]'
+              } ${
+                pinned
+                  ? 'opacity-100'
+                  : 'opacity-0 group-hover:opacity-100 group-focus-within:opacity-100'
+              }`}
+            >
+              Settings
+            </span>
+          </button>
+        </div>
+      </aside>
+    </div>
   );
 });
 

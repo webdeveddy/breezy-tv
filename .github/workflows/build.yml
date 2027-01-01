@@ -1,4 +1,4 @@
-name: Build Breezy TV (Web + Universal Android & Fire TV APK)
+name: Build Breezy TV (Web + Minified Fire TV & Universal Android APKs)
 
 on:
   push:
@@ -32,7 +32,7 @@ jobs:
           npm run lint
           npx tsc --noEmit --strict --target ES2022 --module ESNext --moduleResolution bundler --allowImportingTsExtensions --skipLibCheck server.ts
 
-      - name: Build production web bundle
+      - name: Build lean production web bundle
         run: npm run build
 
       - name: Set up Java 17 (matches Capacitor 6 & Universal minSdk 24 -> targetSdk 35)
@@ -41,21 +41,30 @@ jobs:
           distribution: 'temurin'
           java-version: '17'
 
-      - name: Wrap dist/ with Capacitor 6 for Universal Android (Fire TV, Phones, Foldables & Tablets)
+      - name: Wrap dist/ with Capacitor 6 + Fire TV Vector Assets & R8 Shrinking
         run: |
           npm install --no-save @capacitor/core@6.2.1 @capacitor/cli@6.2.1 @capacitor/android@6.2.1
           rm -rf android capacitor.config.ts capacitor.config.json
           npx cap init "Breezy TV" "tv.breezy.app" --web-dir=dist
           npx cap add android
           npx cap sync android
-          rm -f android/app/src/main/res/drawable-v24/ic_launcher_foreground.xml android/app/src/main/res/drawable/ic_launcher_foreground.xml
+          # Remove default Capacitor raster splash & foreground PNG bloat
+          rm -rf android/app/src/main/res/drawable-port-* android/app/src/main/res/drawable-land-*
+          rm -f android/app/src/main/res/drawable/splash.png
+          rm -f android/app/src/main/res/drawable-v24/ic_launcher_foreground.xml
+          rm -f android/app/src/main/res/mipmap-*/ic_launcher_foreground.png
+          rm -f android/app/src/main/res/mipmap-*/ic_launcher.png android/app/src/main/res/mipmap-*/ic_launcher_round.png
+          # Copy optimized WebP Fire TV banner, pure Vector Drawables, Android 12+ splash & strings.xml
           cp -rf android-assets/res/* android/app/src/main/res/
+          cp -f android-assets/AndroidManifest.xml android/app/src/main/AndroidManifest.xml
+          cp -f android-assets/proguard-rules.pro android/app/proguard-rules.pro
+          cp -f android-assets/gradle/breezy-release-optimize.gradle android/app/breezy-release-optimize.gradle
           cp -f android-assets/java/MainActivity.java android/app/src/main/java/tv/breezy/app/MainActivity.java
           echo "sdk.dir=${ANDROID_HOME:-/usr/local/lib/android/sdk}" > android/local.properties
           node -e '
             const fs = require("fs");
 
-            // 1. Configure Universal SDK bounds (minSdk 24 = Android 7.0 / Fire OS 6/7/8 -> targetSdk 35 = Android 15/16 edge-to-edge)
+            // 1. Configure Universal SDK bounds (minSdk 24 = Fire OS 6/7/8 -> targetSdk 35 = Android 15/16)
             const varsPath = "android/variables.gradle";
             if (fs.existsSync(varsPath)) {
               let vars = fs.readFileSync(varsPath, "utf8");
@@ -65,105 +74,53 @@ jobs:
               fs.writeFileSync(varsPath, vars, "utf8");
             }
 
-            // 2. Configure Universal ABIs (arm64-v8a + armeabi-v7a) for broad phone/tablet/Firestick compatibility
+            // 2. Apply R8 minifyEnabled, shrinkResources, resConfigs("en"), and ABI splits
             const appGradlePath = "android/app/build.gradle";
             if (fs.existsSync(appGradlePath)) {
               let gradle = fs.readFileSync(appGradlePath, "utf8");
-              if (!gradle.includes("abiFilters")) {
-                gradle = gradle.replace(
-                  /defaultConfig\s*\{/,
-                  "defaultConfig {\n        ndk {\n            abiFilters \"arm64-v8a\", \"armeabi-v7a\"\n        }"
-                );
+              if (!gradle.includes("breezy-release-optimize.gradle")) {
+                gradle += "\napply from: \"breezy-release-optimize.gradle\"\n";
                 fs.writeFileSync(appGradlePath, gradle, "utf8");
               }
             }
-
-            // 3. Patch AndroidManifest.xml for Universal Launcher, PiP, Foldable/Resize continuity, Edge-to-Edge, Audio & Updater
-            const manifestPath = "android/app/src/main/AndroidManifest.xml";
-            let xml = fs.readFileSync(manifestPath, "utf8");
-
-            if (!xml.includes("android:usesCleartextTraffic")) {
-              xml = xml.replace(
-                "<application",
-                "<application\n        android:usesCleartextTraffic=\"true\"\n        android:hardwareAccelerated=\"true\"\n        android:resizeableActivity=\"true\"\n        android:banner=\"@drawable/tv_banner\""
-              );
-            }
-
-            if (!xml.includes("REQUEST_INSTALL_PACKAGES")) {
-              xml = xml.replace(
-                /<uses-permission\s+android:name="android\.permission\.INTERNET"\s*\/>/,
-                "<uses-permission android:name=\"android.permission.INTERNET\" />\n    <uses-permission android:name=\"android.permission.ACCESS_NETWORK_STATE\" />\n    <uses-permission android:name=\"android.permission.RECORD_AUDIO\" />\n    <uses-permission android:name=\"android.permission.REQUEST_INSTALL_PACKAGES\" />\n    <uses-feature android:name=\"android.software.leanback\" android:required=\"false\" />\n    <uses-feature android:name=\"android.hardware.touchscreen\" android:required=\"false\" />\n    <uses-feature android:name=\"android.hardware.microphone\" android:required=\"false\" />"
-              );
-            }
-
-            // Zero-loss runtime configChanges + Picture-in-Picture + multi-window support on MainActivity
-            if (xml.includes("android:configChanges=")) {
-              xml = xml.replace(
-                /android:configChanges="[^"]*"/,
-                "android:configChanges=\"orientation|keyboardHidden|keyboard|screenSize|locale|smallestScreenSize|screenLayout|uiMode|density|fontScale\""
-              );
-            }
-            if (!xml.includes("android:supportsPictureInPicture")) {
-              xml = xml.replace(
-                "<activity",
-                "<activity\n            android:supportsPictureInPicture=\"true\"\n            android:resizeableActivity=\"true\""
-              );
-            }
-
-            if (!xml.includes("LEANBACK_LAUNCHER")) {
-              xml = xml.replace(
-                /<category\s+android:name="android\.intent\.category\.LAUNCHER"\s*\/>/,
-                "<category android:name=\"android.intent.category.LAUNCHER\" />\n                <category android:name=\"android.intent.category.LEANBACK_LAUNCHER\" />"
-              );
-            }
-
-            if (!xml.includes("android.intent.action.SEARCH")) {
-              xml = xml.replace(
-                /<\/activity>/,
-                "    <intent-filter>\n                <action android:name=\"android.intent.action.SEARCH\" />\n                <action android:name=\"android.media.action.MEDIA_PLAY_FROM_SEARCH\" />\n                <action android:name=\"com.amazon.device.REQUEST_SEARCH\" />\n                <category android:name=\"android.intent.category.DEFAULT\" />\n            </intent-filter>\n            <meta-data android:name=\"android.app.searchable\" android:resource=\"@xml/searchable\" />\n        </activity>"
-              );
-            }
-
-            // Ensure FileProvider points to universal @xml/file_paths
-            if (xml.includes("FILE_PROVIDER_PATHS")) {
-              xml = xml.replace(
-                /android:resource="@xml\/file_paths"/,
-                "android:resource=\"@xml/file_paths\""
-              );
-            }
-
-            fs.writeFileSync(manifestPath, xml, "utf8");
           '
 
-      - name: Compile Universal Android & Fire TV APK
+      - name: Compile Minified Release APKs (Universal + Firestick armeabi-v7a / arm64-v8a Splits)
         working-directory: android
         run: |
           chmod +x gradlew
-          ./gradlew assembleDebug --no-daemon --stacktrace
+          ./gradlew assembleRelease -PsplitAbi=true --no-daemon --stacktrace
 
-      - name: Prepare Universal APK & SHA-256 Checksum
+      - name: Prepare Release APKs & SHA-256 Checksums
         run: |
           mkdir -p release-artifacts
-          cp android/app/build/outputs/apk/debug/app-debug.apk release-artifacts/breezy-tv.apk
-          (cd release-artifacts && sha256sum breezy-tv.apk > SHA256SUMS.txt)
+          cp android/app/build/outputs/apk/release/app-universal-release.apk release-artifacts/breezy-tv.apk
+          if [ -f android/app/build/outputs/apk/release/app-armeabi-v7a-release.apk ]; then
+            cp android/app/build/outputs/apk/release/app-armeabi-v7a-release.apk release-artifacts/breezy-tv-firestick-armeabi-v7a.apk
+          fi
+          if [ -f android/app/build/outputs/apk/release/app-arm64-v8a-release.apk ]; then
+            cp android/app/build/outputs/apk/release/app-arm64-v8a-release.apk release-artifacts/breezy-tv-firestick-arm64-v8a.apk
+          fi
+          ls -lh release-artifacts/*.apk
+          (cd release-artifacts && sha256sum *.apk > SHA256SUMS.txt)
           cat release-artifacts/SHA256SUMS.txt
 
-      - name: Upload Universal APK Artifact
+      - name: Upload Optimized Fire TV & Universal APK Artifacts
         uses: actions/upload-artifact@v4
         with:
           name: breezy-tv-apk
           path: |
-            release-artifacts/breezy-tv.apk
+            release-artifacts/*.apk
             release-artifacts/SHA256SUMS.txt
 
-      - name: Publish Latest Universal Release (Fire TV Downloader + Mobile Sideload)
+      - name: Publish Latest Release (Fire TV Downloader + Manual Atomic Updater)
         if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || format('v4.2.{0}', github.run_number) }}
           name: Breezy TV ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || format('v4.2.{0}', github.run_number) }}
           files: |
-            release-artifacts/breezy-tv.apk
+            release-artifacts/*.apk
             release-artifacts/SHA256SUMS.txt
           make_latest: true
           generate_release_notes: true

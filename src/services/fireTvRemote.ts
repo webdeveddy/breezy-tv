@@ -23,6 +23,10 @@ export type FireRemoteAction =
 export interface NativeFireRemoteBridge {
   startVoiceSearch: () => void;
   isFireTv?: () => boolean;
+  exitApp?: () => void;
+  getNativeCacheBytes?: () => number;
+  clearNativeCache?: () => void;
+  enforceNativeCacheCap?: () => void;
 }
 
 declare global {
@@ -84,13 +88,29 @@ export function mapKeyboardEventToFireAction(
     return 'VOICE_SEARCH';
   }
 
-  // Dedicated Fire TV Guide button
-  if (key === 'Guide' || key === 'TVGuide' || key === 'F1' || code === 172) {
+  // Dedicated Fire TV Guide / Live TV button
+  if (
+    key === 'Guide' ||
+    key === 'TVGuide' ||
+    key === 'TV' ||
+    key === 'F1' ||
+    code === 172 || // KEYCODE_GUIDE
+    code === 170 || // KEYCODE_TV
+    code === 178 || // KEYCODE_TV_INPUT
+    code === 174 // KEYCODE_BOOKMARK
+  ) {
     return 'GUIDE';
   }
 
-  // Dedicated Fire TV Menu (3-line) button
-  if (key === 'ContextMenu' || key === 'Menu' || key === 'F2' || code === 82) {
+  // Dedicated Fire TV Menu (3-line) / Info button
+  if (
+    key === 'ContextMenu' ||
+    key === 'Menu' ||
+    key === 'Info' ||
+    key === 'F2' ||
+    code === 82 || // KEYCODE_MENU
+    code === 165 // KEYCODE_INFO
+  ) {
     return 'MENU';
   }
 
@@ -98,8 +118,26 @@ export function mapKeyboardEventToFireAction(
   if (key === 'MediaPlayPause' || code === 85 || code === 179) return 'PLAY_PAUSE';
   if (key === 'MediaPlay' || code === 126) return 'PLAY';
   if (key === 'MediaPause' || code === 127) return 'PAUSE';
-  if (key === 'MediaRewind' || code === 89) return 'REWIND';
-  if (key === 'MediaFastForward' || code === 90) return 'FAST_FORWARD';
+  if (
+    key === 'MediaRewind' ||
+    key === 'MediaStepBackward' ||
+    key === 'MediaSkipBackward' ||
+    code === 89 ||
+    code === 273 ||
+    code === 275
+  ) {
+    return 'REWIND';
+  }
+  if (
+    key === 'MediaFastForward' ||
+    key === 'MediaStepForward' ||
+    key === 'MediaSkipForward' ||
+    code === 90 ||
+    code === 272 ||
+    code === 274
+  ) {
+    return 'FAST_FORWARD';
+  }
   if (key === 'AudioVolumeMute' || code === 164) return 'MUTE';
 
   // Channel Up / Down (Fire TV Remote Pro & Fire TV Edition)
@@ -277,11 +315,12 @@ export function triggerNativeFireVoiceSearch(): boolean {
 }
 
 export const FIRE_REMOTE_SHORTCUTS: { button: string; action: string }[] = [
+  { button: 'D-Pad & Select (OK)', action: 'Move smoothly across rows, menus, and confirm highlighted items' },
+  { button: 'Back (↩)', action: 'Close TV Guide, player drawer, or stream; jump to nav rail; press twice on Home to exit' },
+  { button: 'Guide (Live TV)', action: 'Open In-Player TV Guide while watching, or jump to Live TV while browsing' },
+  { button: 'Menu (☰)', action: 'Toggle Player settings drawer, or open and cycle Settings tabs' },
+  { button: 'Play / Pause (⏯)', action: 'Play/Pause video, or immediately watch the highlighted channel or movie' },
+  { button: 'Rewind / Fast Forward (⏪ ⏩)', action: 'Switch Live TV channels, seek ±10s in VOD, or page quickly through lists' },
+  { button: 'CH+ / CH-', action: 'Flip directly to the next or previous Live TV channel' },
   { button: 'Alexa / Voice Button (🎙️)', action: 'Launch Alexa & Voice Search from any screen' },
-  { button: 'D-Pad & Select', action: 'Navigate menus, rows, channels, and confirm actions' },
-  { button: 'Back (↩)', action: 'Close player drawer, exit playback, or step back to nav rail' },
-  { button: 'Menu (☰)', action: 'Open Player OSD menu or jump straight to Settings' },
-  { button: 'Play / Pause (⏯)', action: 'Toggle playback or start the highlighted title/channel' },
-  { button: 'Rewind / Fast Forward (⏪ ⏩)', action: 'Seek ±10s in video or switch Live TV channels' },
-  { button: 'Guide / CH+ / CH-', action: 'Open Live TV Guide or flip live channels up and down' },
 ];

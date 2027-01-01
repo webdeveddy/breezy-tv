@@ -4,6 +4,7 @@ import {
   hasNativeFireVoiceBridge,
   isWebSpeechAvailable,
   triggerNativeFireVoiceSearch,
+  type FireRemoteAction,
   type SpeechRecognitionLike,
 } from '../services/fireTvRemote';
 import { BreezyBrandMark } from './BreezyBrandLogo';
@@ -177,6 +178,17 @@ export function VoiceSearchModal({
   }, []);
 
   useEffect(() => {
+    const moveModalFocus = (delta: -1 | 1) => {
+      const container = modalRef.current;
+      if (!container) return;
+      const buttons = Array.from(container.querySelectorAll<HTMLElement>('button:not([disabled])'));
+      if (buttons.length === 0) return;
+      const active = document.activeElement as HTMLElement | null;
+      const idx = active ? buttons.indexOf(active) : -1;
+      const nextIdx = idx === -1 ? 0 : (idx + delta + buttons.length) % buttons.length;
+      buttons[nextIdx].focus({ preventScroll: true });
+    };
+
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape' || e.key === 'Backspace' || e.key === 'BrowserBack') {
         e.preventDefault();
@@ -185,21 +197,36 @@ export function VoiceSearchModal({
         return;
       }
       if (e.key === 'ArrowLeft' || e.key === 'ArrowRight' || e.key === 'ArrowUp' || e.key === 'ArrowDown') {
-        const container = modalRef.current;
-        if (!container) return;
-        const buttons = Array.from(container.querySelectorAll<HTMLElement>('button:not([disabled])'));
-        if (buttons.length === 0) return;
         e.preventDefault();
         e.stopPropagation();
-        const active = document.activeElement as HTMLElement | null;
-        const idx = active ? buttons.indexOf(active) : -1;
-        const delta = e.key === 'ArrowLeft' || e.key === 'ArrowUp' ? -1 : 1;
-        const nextIdx = idx === -1 ? 0 : (idx + delta + buttons.length) % buttons.length;
-        buttons[nextIdx].focus({ preventScroll: true });
+        moveModalFocus(e.key === 'ArrowLeft' || e.key === 'ArrowUp' ? -1 : 1);
       }
     };
+
+    const onNativeRemoteKey = (evt: Event) => {
+      const action = (evt as CustomEvent<{ action?: FireRemoteAction }>).detail?.action;
+      if (!action) return;
+      evt.stopImmediatePropagation();
+      if (action === 'BACK') {
+        onClose();
+      } else if (action === 'LEFT' || action === 'UP') {
+        moveModalFocus(-1);
+      } else if (action === 'RIGHT' || action === 'DOWN') {
+        moveModalFocus(1);
+      } else if (action === 'SELECT' || action === 'PLAY_PAUSE' || action === 'PLAY') {
+        const active = document.activeElement as HTMLElement | null;
+        if (active && modalRef.current?.contains(active) && active.tagName === 'BUTTON') {
+          active.click();
+        }
+      }
+    };
+
     window.addEventListener('keydown', onKeyDown, true);
-    return () => window.removeEventListener('keydown', onKeyDown, true);
+    window.addEventListener('breezy-remote-key', onNativeRemoteKey, true);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown, true);
+      window.removeEventListener('breezy-remote-key', onNativeRemoteKey, true);
+    };
   }, [onClose]);
 
   const nativeAvailable = hasNativeFireVoiceBridge();
