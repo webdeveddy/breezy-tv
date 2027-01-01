@@ -1,8 +1,11 @@
-import { useMemo, useState } from 'react';
+import { memo, useMemo, useState } from 'react';
 import { Clapperboard, Info, Play, SlidersHorizontal } from 'lucide-react';
 import type { LiveChannel } from '../data/catalog';
+import { useAutoLoadMore } from '../hooks/useAutoLoadMore';
+import { useBrowseViewMode } from '../hooks/useBrowseViewMode';
 import type { AdaptiveLayoutState } from '../services/windowClassEngine';
 import { ChannelArtwork } from './ChannelArtwork';
+import { AutoLoadSentinel, ChannelListRow, ViewModeToggle } from './ChannelListRow';
 
 interface SeriesViewProps {
   layout: AdaptiveLayoutState;
@@ -13,7 +16,91 @@ interface SeriesViewProps {
   onOpenSourcesSettings: () => void;
 }
 
-const SERIES_TABS = ['All Shows', 'Entertainment', 'Documentaries', 'Kids & Family'] as const;
+const SERIES_TABS = [
+  'All Shows',
+  'Comedy & Sitcoms',
+  'Drama',
+  'Crime & Mystery',
+  'True Crime',
+  'Action & Adventure',
+  'Sci-Fi & Fantasy',
+  'Horror & Supernatural',
+  'Reality & Competition',
+  'Game Shows',
+  'Documentary & Nature',
+  'Kids & Family',
+  'Anime & Animation',
+  'Food & Cooking',
+  'Home & Lifestyle',
+  'Talk & Late Night',
+  'Gaming & Tech',
+  'Classic TV & Retro',
+  'Music & Culture',
+] as const;
+
+type SeriesGenreTab = (typeof SERIES_TABS)[number];
+
+interface SeriesRule {
+  tab: Exclude<SeriesGenreTab, 'All Shows'>;
+  mainMatch?: LiveChannel['mainCategory'];
+  legacyCat?: LiveChannel['category'];
+  pattern: RegExp;
+}
+
+const SERIES_GENRE_RULES: readonly SeriesRule[] = [
+  { tab: 'Comedy & Sitcoms', mainMatch: 'Comedy', pattern: /\b(comedy|sitcom|stand-?up|funny|laugh|humor|improv|failarmy)\b/ },
+  { tab: 'Drama', pattern: /\b(drama|soap|telenovela|heartland|degrassi|beverly hills|romance|prestige)\b/ },
+  { tab: 'Crime & Mystery', mainMatch: 'Crime & Mystery', pattern: /\b(crime|mystery|detective|csi|ncis|midsomer|matlock|perry mason|police|law)\b/ },
+  { tab: 'True Crime', pattern: /\b(true crime|forensic|cold case|court|judge|unsolved|murder|first 48|dateline|48 hours|investigation)\b/ },
+  { tab: 'Action & Adventure', pattern: /\b(action|adventure|macgyver|baywatch|thriller|hero|spy|survival)\b/ },
+  { tab: 'Sci-Fi & Fantasy', pattern: /\b(sci-?fi|scifi|fantasy|star trek|doctor who|stargate|space|alien|future)\b/ },
+  { tab: 'Horror & Supernatural', pattern: /\b(horror|supernatural|paranormal|ghost|ufo|haunted|terror|monster|zombie)\b/ },
+  { tab: 'Reality & Competition', mainMatch: 'Reality & Game Shows', pattern: /\b(reality|survivor|bachelor|hell'?s kitchen|masterchef|top chef|pawn|storage|auction|talent|bar rescue|shark tank)\b/ },
+  { tab: 'Game Shows', pattern: /\b(game show|feud|jeopardy|wheel of fortune|price is right|deal or no deal|trivia|quiz)\b/ },
+  { tab: 'Documentary & Nature', mainMatch: 'Documentary & Science', legacyCat: 'Documentaries', pattern: /\b(doc|documentary|nature|wildlife|science|history|discovery|nat geo|travel)\b/ },
+  { tab: 'Kids & Family', mainMatch: 'Kids & Animation', legacyCat: 'Kids', pattern: /\b(kids|family|preschool|nick|disney|pbs kids|treehouse)\b/ },
+  { tab: 'Anime & Animation', mainMatch: 'Anime', pattern: /\b(anime|manga|crunchyroll|cartoon|toon|animation|pokemon|naruto|one piece|dragon ball)\b/ },
+  { tab: 'Food & Cooking', pattern: /\b(food|cooking|kitchen|chef|tasty|culinary|bake|recipe|gordon)\b/ },
+  { tab: 'Home & Lifestyle', mainMatch: 'Entertainment & Lifestyle', pattern: /\b(home|hgtv|diy|design|garden|real estate|property|fashion|beauty|fitness|wellness|pets|automotive)\b/ },
+  { tab: 'Talk & Late Night', pattern: /\b(talk|late night|pop culture|celebrity|interview|conan|tonight|daily show)\b/ },
+  { tab: 'Gaming & Tech', mainMatch: 'Gaming & Tech', pattern: /\b(gaming|esports|gamer|twitch|ign|arcade|minecraft|tech|gadget)\b/ },
+  { tab: 'Classic TV & Retro', pattern: /\b(classic|retro|vintage|oldies|throwback|50s|60s|70s|80s|90s|bonanza|love boat|three'?s company)\b/ },
+  { tab: 'Music & Culture', mainMatch: 'Music & Radio', pattern: /\b(music|mtv|vevo|concert|radio|rock|pop|hip-?hop|jazz|country|culture|art)\b/ },
+];
+
+const SeriesGridCard = memo(function SeriesGridCard({
+  channel,
+  onOpenDetail,
+  onFocusItem,
+}: {
+  channel: LiveChannel;
+  onOpenDetail: (id: string) => void;
+  onFocusItem: () => void;
+}) {
+  return (
+    <button
+      type="button"
+      onClick={() => onOpenDetail(channel.id)}
+      onFocus={onFocusItem}
+      className="cv-auto-card tv-card group flex h-full cursor-pointer flex-col overflow-hidden rounded-2xl border border-outline bg-surface-container text-left transition-transform duration-150 hover:scale-[1.03] hover:border-primary focus:scale-[1.03] focus:outline-none focus-visible:ring-[3px] focus-visible:ring-primary"
+    >
+      <div className="aspect-video w-full">
+        <ChannelArtwork channel={channel} showLiveBadge showSourceBadge />
+      </div>
+      <div className="flex flex-col gap-1 p-4">
+        <span className="font-label text-xs font-semibold text-primary tabular-nums">
+          {channel.mainCategory} · CH {channel.number}
+        </span>
+        <span className="truncate font-headline text-lg font-semibold text-on-surface">
+          {channel.name}
+        </span>
+        <span className="truncate font-body text-sm text-on-surface-variant">
+          {channel.currentShow}
+        </span>
+      </div>
+    </button>
+  );
+});
 
 export function SeriesView({
   layout,
@@ -24,8 +111,8 @@ export function SeriesView({
   onOpenSourcesSettings,
 }: SeriesViewProps) {
   const pageSize = layout.isLowRam ? 16 : 24;
-  const [activeTab, setActiveTab] = useState<(typeof SERIES_TABS)[number]>('All Shows');
-  const [visibleLimit, setVisibleLimit] = useState<number>(pageSize);
+  const [activeTab, setActiveTab] = useState<SeriesGenreTab>('All Shows');
+  const { viewMode, setViewMode } = useBrowseViewMode();
 
   const allSeriesChannels = useMemo(
     () =>
@@ -33,21 +120,53 @@ export function SeriesView({
         (c) =>
           c.category === 'Entertainment' ||
           c.category === 'Documentaries' ||
-          c.category === 'Kids'
+          c.category === 'Kids' ||
+          c.mainCategory === 'TV Series & 24/7' ||
+          c.mainCategory === 'Comedy' ||
+          c.mainCategory === 'Crime & Mystery' ||
+          c.mainCategory === 'Reality & Game Shows' ||
+          c.mainCategory === 'Anime' ||
+          c.mainCategory === 'Gaming & Tech'
       ),
     [liveChannels]
   );
 
-  const filteredChannels = useMemo(() => {
-    if (activeTab === 'All Shows') return allSeriesChannels;
-    if (activeTab === 'Entertainment') {
-      return allSeriesChannels.filter((c) => c.category === 'Entertainment');
+  // Single-pass genre bucketing so switching genre tabs is O(1) instant
+  const channelsByTab = useMemo(() => {
+    const map = new Map<SeriesGenreTab, LiveChannel[]>();
+    map.set('All Shows', allSeriesChannels);
+    for (const rule of SERIES_GENRE_RULES) {
+      map.set(rule.tab, []);
     }
-    if (activeTab === 'Documentaries') {
-      return allSeriesChannels.filter((c) => c.category === 'Documentaries');
+    for (let i = 0; i < allSeriesChannels.length; i += 1) {
+      const ch = allSeriesChannels[i];
+      const hay = `${ch.mainCategory} ${ch.subCategory} ${ch.name} ${ch.groupTitle ?? ''} ${ch.currentShow} ${ch.description}`.toLowerCase();
+      for (let r = 0; r < SERIES_GENRE_RULES.length; r += 1) {
+        const rule = SERIES_GENRE_RULES[r];
+        if (
+          (rule.mainMatch && ch.mainCategory === rule.mainMatch) ||
+          (rule.legacyCat && ch.category === rule.legacyCat) ||
+          rule.pattern.test(hay)
+        ) {
+          map.get(rule.tab)!.push(ch);
+        }
+      }
     }
-    return allSeriesChannels.filter((c) => c.category === 'Kids');
-  }, [activeTab, allSeriesChannels]);
+    return map;
+  }, [allSeriesChannels]);
+
+  const filteredChannels = channelsByTab.get(activeTab) ?? allSeriesChannels;
+
+  const {
+    visibleLimit,
+    hasMore,
+    sentinelRef,
+    handleItemFocusNearEnd,
+  } = useAutoLoadMore({
+    totalCount: filteredChannels.length,
+    pageSize,
+    resetKey: activeTab,
+  });
 
   const renderedChannels = useMemo(
     () => filteredChannels.slice(0, visibleLimit),
@@ -135,81 +254,116 @@ export function SeriesView({
         </div>
       </section>
 
-      {/* 2. Series Category Tabs */}
-      <section aria-label="Series Categories" className="flex flex-wrap items-center justify-between gap-3">
-        <div role="tablist" aria-label="Filter series channels" className="flex flex-wrap items-center gap-2">
+      {/* 2. All Popular Series & Show Genres + View Mode Toggle */}
+      <section aria-label="Series Categories" className="flex flex-col gap-2.5">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <span className="font-label text-xs font-bold tracking-wider text-on-surface-variant uppercase">
+            Popular Show &amp; Series Genres
+          </span>
+          <div className="flex items-center gap-3">
+            <span className="font-body text-sm font-medium text-on-surface-variant tabular-nums">
+              {filteredChannels.length} {filteredChannels.length === 1 ? 'channel' : 'channels'}
+            </span>
+            <ViewModeToggle mode={viewMode} onChange={setViewMode} compact />
+          </div>
+        </div>
+        <div
+          role="tablist"
+          aria-label="Filter series channels"
+          className="flex items-center gap-2 overflow-x-auto pb-1"
+        >
           {SERIES_TABS.map((tab) => {
             const active = activeTab === tab;
+            const count = channelsByTab.get(tab)?.length ?? 0;
             return (
               <button
                 key={tab}
                 type="button"
                 role="tab"
                 aria-selected={active}
-                onClick={() => {
-                  setActiveTab(tab);
-                  setVisibleLimit(pageSize);
-                }}
-                className={`min-h-[44px] cursor-pointer rounded-full px-5 py-2 font-label text-sm font-semibold transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-primary sm:text-base whitespace-nowrap ${
+                onClick={() => setActiveTab(tab)}
+                className={`inline-flex min-h-[42px] shrink-0 cursor-pointer items-center gap-1.5 rounded-full px-4 py-1.5 font-label text-sm font-semibold transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-primary whitespace-nowrap ${
                   active
                     ? 'bg-primary text-on-primary'
-                    : 'border border-outline bg-surface-container text-on-surface-variant hover:text-on-surface'
+                    : count === 0
+                      ? 'border border-outline/60 bg-surface-container/60 text-on-surface-variant/65 hover:text-on-surface'
+                      : 'border border-outline bg-surface-container text-on-surface-variant hover:text-on-surface'
                 }`}
               >
-                {tab}
+                <span>{tab}</span>
+                <span
+                  className={`text-xs tabular-nums ${
+                    active ? 'text-on-primary/80' : 'text-on-surface-variant/75'
+                  }`}
+                >
+                  {count}
+                </span>
               </button>
             );
           })}
         </div>
-
-        <span className="font-body text-sm font-medium text-on-surface-variant tabular-nums">
-          {filteredChannels.length} {filteredChannels.length === 1 ? 'channel' : 'channels'}
-        </span>
       </section>
 
-      {/* 3. Live Series & Shows Grid */}
-      <section
-        aria-label="Live Series Channels"
-        className="grid items-stretch gap-5"
-        style={{
-          gridTemplateColumns: `repeat(${Math.max(1, Math.min(layout.cardColumns, 4))}, minmax(0, 1fr))`,
-        }}
-      >
-        {renderedChannels.map((ch) => (
-          <button
-            key={ch.id}
-            type="button"
-            onClick={() => onOpenDetail(ch.id)}
-            className="tv-card group flex h-full cursor-pointer flex-col overflow-hidden rounded-2xl border border-outline bg-surface-container text-left transition-transform duration-150 hover:scale-[1.03] hover:border-primary focus:scale-[1.03] focus:outline-none focus-visible:ring-[3px] focus-visible:ring-primary"
-          >
-            <div className="aspect-video w-full">
-              <ChannelArtwork channel={ch} showLiveBadge showSourceBadge />
-            </div>
-            <div className="flex flex-col gap-1 p-4">
-              <span className="font-label text-xs font-semibold text-primary tabular-nums">
-                {ch.category} · CH {ch.number}
-              </span>
-              <span className="truncate font-headline text-lg font-semibold text-on-surface">
-                {ch.name}
-              </span>
-              <span className="truncate font-body text-sm text-on-surface-variant">
-                {ch.currentShow}
-              </span>
-            </div>
-          </button>
-        ))}
-      </section>
-
-      {filteredChannels.length > renderedChannels.length && (
-        <div className="flex justify-center pt-1">
+      {/* 3. Live Series & Shows (Grid or List View with Auto-Load) */}
+      {renderedChannels.length === 0 ? (
+        <div className="flex flex-col items-center gap-4 rounded-2xl border border-outline bg-surface-container p-10 text-center">
+          <p className="font-body text-base text-on-surface-variant">
+            No show channels matched &ldquo;{activeTab}&rdquo;.
+          </p>
           <button
             type="button"
-            onClick={() => setVisibleLimit((prev) => prev + pageSize)}
-            className="min-h-[48px] cursor-pointer rounded-full border border-outline bg-surface-container px-8 py-3 font-label text-sm font-semibold text-on-surface transition-colors hover:border-primary focus:outline-none focus-visible:ring-2 focus-visible:ring-primary"
+            onClick={() => setActiveTab('All Shows')}
+            className="min-h-[44px] cursor-pointer rounded-full bg-primary px-6 py-2.5 font-label text-sm font-semibold text-on-primary"
           >
-            Load More Channels ({filteredChannels.length - renderedChannels.length} remaining)
+            Show All Shows
           </button>
         </div>
+      ) : viewMode === 'list' ? (
+        <section aria-label="Live Series Channels" className="flex flex-col gap-2.5">
+          {renderedChannels.map((ch, idx) => (
+            <ChannelListRow
+              key={ch.id}
+              channel={ch}
+              onPrimaryClick={() => onWatchLive(ch)}
+              onFocusItem={() => handleItemFocusNearEnd(idx)}
+              onOpenDetail={() => onOpenDetail(ch.id)}
+            />
+          ))}
+          <AutoLoadSentinel
+            sentinelRef={sentinelRef}
+            hasMore={hasMore}
+            shownCount={renderedChannels.length}
+            totalCount={filteredChannels.length}
+            label="show channels"
+          />
+        </section>
+      ) : (
+        <>
+          <section
+            aria-label="Live Series Channels"
+            className="grid items-stretch gap-5"
+            style={{
+              gridTemplateColumns: `repeat(${Math.max(1, Math.min(layout.cardColumns, 4))}, minmax(0, 1fr))`,
+            }}
+          >
+            {renderedChannels.map((ch, idx) => (
+              <SeriesGridCard
+                key={ch.id}
+                channel={ch}
+                onOpenDetail={onOpenDetail}
+                onFocusItem={() => handleItemFocusNearEnd(idx)}
+              />
+            ))}
+          </section>
+
+          <AutoLoadSentinel
+            sentinelRef={sentinelRef}
+            hasMore={hasMore}
+            shownCount={renderedChannels.length}
+            totalCount={filteredChannels.length}
+            label="show channels"
+          />
+        </>
       )}
     </div>
   );

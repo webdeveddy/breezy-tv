@@ -1,9 +1,11 @@
 import { startTransition, useCallback, useMemo, useState } from 'react';
 import { Bookmark, Check, Info, Play, Radio, SlidersHorizontal } from 'lucide-react';
 import type { LiveChannel } from '../data/catalog';
+import { useBrowseViewMode } from '../hooks/useBrowseViewMode';
 import type { AdaptiveLayoutState } from '../services/windowClassEngine';
 import { BreezyBrandLockup } from './BreezyBrandLogo';
 import { ChannelArtwork } from './ChannelArtwork';
+import { ChannelListRow, ViewModeToggle } from './ChannelListRow';
 
 interface HomeViewProps {
   layout: AdaptiveLayoutState;
@@ -35,6 +37,7 @@ export function HomeView({
   onOpenSourcesSettings,
 }: HomeViewProps) {
   const [selectedHeroId, setSelectedHeroId] = useState<string | null>(null);
+  const { viewMode, setViewMode } = useBrowseViewMode();
   const handlePreviewChannel = useCallback((id: string) => {
     startTransition(() => {
       setSelectedHeroId((prev) => (prev === id ? prev : id));
@@ -151,7 +154,7 @@ export function HomeView({
       {!layout.useBottomNav && (
         <header className="flex flex-wrap items-center justify-between gap-4">
           <BreezyBrandLockup size={isTv ? 'sm' : 'md'} />
-          <div className="flex items-center gap-3">
+          <div className="flex flex-wrap items-center gap-3">
             <span className="font-body text-sm font-medium text-on-surface-variant tabular-nums">
               {isSyncingPlaylists
                 ? `Loading playlists · ${liveChannels.length} channels ready`
@@ -159,6 +162,7 @@ export function HomeView({
                   ? `${liveChannels.length} live channels · Syncing TV guide...`
                   : `${liveChannels.length} live channels · ${epgMatchedCount} EPG synced`}
             </span>
+            <ViewModeToggle mode={viewMode} onChange={setViewMode} compact />
             <button
               type="button"
               onClick={onOpenSourcesSettings}
@@ -171,6 +175,14 @@ export function HomeView({
             </button>
           </div>
         </header>
+      )}
+      {layout.useBottomNav && (
+        <div className="flex items-center justify-between gap-3">
+          <span className="font-body text-xs font-medium text-on-surface-variant tabular-nums">
+            {liveChannels.length} live channels
+          </span>
+          <ViewModeToggle mode={viewMode} onChange={setViewMode} compact />
+        </div>
       )}
 
       {/* 1. Featured Live Broadcast Hero Showcase */}
@@ -308,7 +320,7 @@ export function HomeView({
         </div>
       </section>
 
-      {/* 2. Recently Watched Row (Only rendered when user has genuinely tuned channels) */}
+      {/* 2. Recently Watched Row */}
       {recentChannels.length > 0 && (
         <section aria-labelledby="recent-heading" className="flex flex-col gap-4">
           <div className="flex items-center justify-between gap-4">
@@ -320,47 +332,63 @@ export function HomeView({
             </h2>
           </div>
 
-          <div
-            className={
-              compactScroll
-                ? 'flex gap-4 overflow-x-auto pb-2'
-                : 'grid items-stretch gap-5'
-            }
-            style={
-              compactScroll
-                ? undefined
-                : { gridTemplateColumns: `repeat(${rowCols}, minmax(0, 1fr))` }
-            }
-          >
-            {recentChannels.map((ch) => (
-              <button
-                key={`recent-${ch.id}`}
-                type="button"
-                onFocus={() => handlePreviewChannel(ch.id)}
-                onMouseEnter={() => handlePreviewChannel(ch.id)}
-                onClick={() => onWatchLive(ch)}
-                className={`tv-card group flex cursor-pointer flex-col overflow-hidden rounded-2xl border border-outline bg-surface-container text-left transition-transform duration-150 hover:scale-[1.03] hover:border-primary focus:scale-[1.03] focus:outline-none focus-visible:ring-[3px] focus-visible:ring-primary ${
-                  compactScroll ? 'w-[240px] shrink-0' : 'h-full'
-                }`}
-              >
-                <div className="aspect-video w-full">
-                  <ChannelArtwork channel={ch} showLiveBadge showSourceBadge />
-                </div>
-                <div className="flex flex-col gap-1 p-3.5 sm:p-4">
-                  <div className="flex items-center justify-between gap-2 font-label text-xs font-semibold text-primary tabular-nums">
-                    <span>CH {ch.number}</span>
-                    <span>{ch.timeLeft}</span>
+          {viewMode === 'list' ? (
+            <div className="flex flex-col gap-2.5">
+              {recentChannels.map((ch) => (
+                <ChannelListRow
+                  key={`recent-list-${ch.id}`}
+                  channel={ch}
+                  isSelected={ch.id === heroChannel.id}
+                  onPrimaryClick={() => onWatchLive(ch)}
+                  onFocusItem={() => handlePreviewChannel(ch.id)}
+                  onMouseEnterItem={() => handlePreviewChannel(ch.id)}
+                  onOpenDetail={() => onOpenDetail(ch.id)}
+                />
+              ))}
+            </div>
+          ) : (
+            <div
+              className={
+                compactScroll
+                  ? 'flex gap-4 overflow-x-auto pb-2'
+                  : 'grid items-stretch gap-5'
+              }
+              style={
+                compactScroll
+                  ? undefined
+                  : { gridTemplateColumns: `repeat(${rowCols}, minmax(0, 1fr))` }
+              }
+            >
+              {recentChannels.map((ch) => (
+                <button
+                  key={`recent-${ch.id}`}
+                  type="button"
+                  onFocus={() => handlePreviewChannel(ch.id)}
+                  onMouseEnter={() => handlePreviewChannel(ch.id)}
+                  onClick={() => onWatchLive(ch)}
+                  className={`cv-auto-card tv-card group flex cursor-pointer flex-col overflow-hidden rounded-2xl border border-outline bg-surface-container text-left transition-transform duration-150 hover:scale-[1.03] hover:border-primary focus:scale-[1.03] focus:outline-none focus-visible:ring-[3px] focus-visible:ring-primary ${
+                    compactScroll ? 'w-[240px] shrink-0' : 'h-full'
+                  }`}
+                >
+                  <div className="aspect-video w-full">
+                    <ChannelArtwork channel={ch} showLiveBadge showSourceBadge />
                   </div>
-                  <span className="truncate font-headline text-base font-semibold text-on-surface sm:text-lg">
-                    {ch.name}
-                  </span>
-                  <span className="truncate font-body text-xs text-on-surface-variant sm:text-sm">
-                    {ch.currentShow}
-                  </span>
-                </div>
-              </button>
-            ))}
-          </div>
+                  <div className="flex flex-col gap-1 p-3.5 sm:p-4">
+                    <div className="flex items-center justify-between gap-2 font-label text-xs font-semibold text-primary tabular-nums">
+                      <span>CH {ch.number}</span>
+                      <span>{ch.timeLeft}</span>
+                    </div>
+                    <span className="truncate font-headline text-base font-semibold text-on-surface sm:text-lg">
+                      {ch.name}
+                    </span>
+                    <span className="truncate font-body text-xs text-on-surface-variant sm:text-sm">
+                      {ch.currentShow}
+                    </span>
+                  </div>
+                </button>
+              ))}
+            </div>
+          )}
         </section>
       )}
 
@@ -382,57 +410,73 @@ export function HomeView({
           </button>
         </div>
 
-        <div
-          className={
-            compactScroll ? 'flex gap-4 overflow-x-auto pb-2' : 'grid items-stretch gap-5'
-          }
-          style={
-            compactScroll
-              ? undefined
-              : { gridTemplateColumns: `repeat(${rowCols}, minmax(0, 1fr))` }
-          }
-        >
-          {liveNowRow.map((ch, idx) => (
-            <button
-              key={ch.id}
-              type="button"
-              onFocus={() => handlePreviewChannel(ch.id)}
-              onMouseEnter={() => handlePreviewChannel(ch.id)}
-              onClick={() => onWatchLive(ch)}
-              className={`tv-card group flex cursor-pointer flex-col overflow-hidden rounded-2xl bg-surface-container text-left transition-transform duration-150 focus:scale-[1.03] focus:outline-none ${
-                compactScroll ? 'w-[248px] shrink-0' : 'h-full'
-              } ${
-                idx === 0 && ch.id === heroChannel.id
-                  ? 'border border-primary/70'
-                  : 'border border-outline hover:scale-[1.03] hover:border-primary'
-              }`}
-            >
-              <div className="relative aspect-video w-full">
-                <ChannelArtwork channel={ch} showLiveBadge showSourceBadge />
-                {ch.hasEpg && ch.progress > 0 && (
-                  <div className="absolute inset-x-0 bottom-0 z-20 h-1 bg-black/60">
-                    <div
-                      className="h-full bg-primary"
-                      style={{ width: `${ch.progress}%` }}
-                    />
-                  </div>
-                )}
-              </div>
-              <div className="flex flex-col gap-1 p-3.5 sm:p-4">
-                <div className="flex items-center justify-between gap-2 font-label text-xs font-semibold text-primary tabular-nums">
-                  <span>CH {ch.number}</span>
-                  <span>{ch.category}</span>
+        {viewMode === 'list' ? (
+          <div className="flex flex-col gap-2.5">
+            {liveNowRow.map((ch) => (
+              <ChannelListRow
+                key={`live-list-${ch.id}`}
+                channel={ch}
+                isSelected={ch.id === heroChannel.id}
+                onPrimaryClick={() => onWatchLive(ch)}
+                onFocusItem={() => handlePreviewChannel(ch.id)}
+                onMouseEnterItem={() => handlePreviewChannel(ch.id)}
+                onOpenDetail={() => onOpenDetail(ch.id)}
+              />
+            ))}
+          </div>
+        ) : (
+          <div
+            className={
+              compactScroll ? 'flex gap-4 overflow-x-auto pb-2' : 'grid items-stretch gap-5'
+            }
+            style={
+              compactScroll
+                ? undefined
+                : { gridTemplateColumns: `repeat(${rowCols}, minmax(0, 1fr))` }
+            }
+          >
+            {liveNowRow.map((ch, idx) => (
+              <button
+                key={ch.id}
+                type="button"
+                onFocus={() => handlePreviewChannel(ch.id)}
+                onMouseEnter={() => handlePreviewChannel(ch.id)}
+                onClick={() => onWatchLive(ch)}
+                className={`cv-auto-card tv-card group flex cursor-pointer flex-col overflow-hidden rounded-2xl bg-surface-container text-left transition-transform duration-150 focus:scale-[1.03] focus:outline-none ${
+                  compactScroll ? 'w-[248px] shrink-0' : 'h-full'
+                } ${
+                  idx === 0 && ch.id === heroChannel.id
+                    ? 'border border-primary/70'
+                    : 'border border-outline hover:scale-[1.03] hover:border-primary'
+                }`}
+              >
+                <div className="relative aspect-video w-full">
+                  <ChannelArtwork channel={ch} showLiveBadge showSourceBadge />
+                  {ch.hasEpg && ch.progress > 0 && (
+                    <div className="absolute inset-x-0 bottom-0 z-20 h-1 bg-black/60">
+                      <div
+                        className="h-full bg-primary"
+                        style={{ width: `${ch.progress}%` }}
+                      />
+                    </div>
+                  )}
                 </div>
-                <span className="truncate font-headline text-base font-semibold text-on-surface sm:text-lg">
-                  {ch.name}
-                </span>
-                <span className="truncate font-body text-xs text-on-surface-variant sm:text-sm">
-                  {ch.currentShow}
-                </span>
-              </div>
-            </button>
-          ))}
-        </div>
+                <div className="flex flex-col gap-1 p-3.5 sm:p-4">
+                  <div className="flex items-center justify-between gap-2 font-label text-xs font-semibold text-primary tabular-nums">
+                    <span>CH {ch.number}</span>
+                    <span>{ch.category}</span>
+                  </div>
+                  <span className="truncate font-headline text-base font-semibold text-on-surface sm:text-lg">
+                    {ch.name}
+                  </span>
+                  <span className="truncate font-body text-xs text-on-surface-variant sm:text-sm">
+                    {ch.currentShow}
+                  </span>
+                </div>
+              </button>
+            ))}
+          </div>
+        )}
       </section>
 
       {/* 4. 24/7 Movies & Cinema Row */}
@@ -444,41 +488,57 @@ export function HomeView({
           >
             24/7 Movies &amp; Cinema
           </h2>
-          <div
-            className={
-              compactScroll ? 'flex gap-4 overflow-x-auto pb-2' : 'grid items-stretch gap-5'
-            }
-            style={
-              compactScroll
-                ? undefined
-                : { gridTemplateColumns: `repeat(${rowCols}, minmax(0, 1fr))` }
-            }
-          >
-            {movieChannels.map((ch) => (
-              <button
-                key={`mv-${ch.id}`}
-                type="button"
-                onFocus={() => handlePreviewChannel(ch.id)}
-                onMouseEnter={() => handlePreviewChannel(ch.id)}
-                onClick={() => onOpenDetail(ch.id)}
-                className={`tv-card group flex cursor-pointer flex-col overflow-hidden rounded-2xl border border-outline bg-surface-container text-left transition-transform duration-150 hover:scale-[1.03] hover:border-primary focus:scale-[1.03] focus:outline-none focus-visible:ring-[3px] focus-visible:ring-primary ${
-                  compactScroll ? 'w-[240px] shrink-0' : 'h-full'
-                }`}
-              >
-                <div className="aspect-video w-full">
-                  <ChannelArtwork channel={ch} showSourceBadge />
-                </div>
-                <div className="flex flex-col gap-1 p-3.5 sm:p-4">
-                  <span className="truncate font-headline text-base font-semibold text-on-surface sm:text-lg">
-                    {ch.name}
-                  </span>
-                  <span className="truncate font-body text-xs text-on-surface-variant sm:text-sm">
-                    {ch.currentShow}
-                  </span>
-                </div>
-              </button>
-            ))}
-          </div>
+          {viewMode === 'list' ? (
+            <div className="flex flex-col gap-2.5">
+              {movieChannels.map((ch) => (
+                <ChannelListRow
+                  key={`mv-list-${ch.id}`}
+                  channel={ch}
+                  isSelected={ch.id === heroChannel.id}
+                  onPrimaryClick={() => onWatchLive(ch)}
+                  onFocusItem={() => handlePreviewChannel(ch.id)}
+                  onMouseEnterItem={() => handlePreviewChannel(ch.id)}
+                  onOpenDetail={() => onOpenDetail(ch.id)}
+                />
+              ))}
+            </div>
+          ) : (
+            <div
+              className={
+                compactScroll ? 'flex gap-4 overflow-x-auto pb-2' : 'grid items-stretch gap-5'
+              }
+              style={
+                compactScroll
+                  ? undefined
+                  : { gridTemplateColumns: `repeat(${rowCols}, minmax(0, 1fr))` }
+              }
+            >
+              {movieChannels.map((ch) => (
+                <button
+                  key={`mv-${ch.id}`}
+                  type="button"
+                  onFocus={() => handlePreviewChannel(ch.id)}
+                  onMouseEnter={() => handlePreviewChannel(ch.id)}
+                  onClick={() => onOpenDetail(ch.id)}
+                  className={`cv-auto-card tv-card group flex cursor-pointer flex-col overflow-hidden rounded-2xl border border-outline bg-surface-container text-left transition-transform duration-150 hover:scale-[1.03] hover:border-primary focus:scale-[1.03] focus:outline-none focus-visible:ring-[3px] focus-visible:ring-primary ${
+                    compactScroll ? 'w-[240px] shrink-0' : 'h-full'
+                  }`}
+                >
+                  <div className="aspect-video w-full">
+                    <ChannelArtwork channel={ch} showSourceBadge />
+                  </div>
+                  <div className="flex flex-col gap-1 p-3.5 sm:p-4">
+                    <span className="truncate font-headline text-base font-semibold text-on-surface sm:text-lg">
+                      {ch.name}
+                    </span>
+                    <span className="truncate font-body text-xs text-on-surface-variant sm:text-sm">
+                      {ch.currentShow}
+                    </span>
+                  </div>
+                </button>
+              ))}
+            </div>
+          )}
         </section>
       )}
 
@@ -491,44 +551,60 @@ export function HomeView({
           >
             Live News &amp; Sports
           </h2>
-          <div
-            className={
-              compactScroll ? 'flex gap-4 overflow-x-auto pb-2' : 'grid items-stretch gap-5'
-            }
-            style={
-              compactScroll
-                ? undefined
-                : { gridTemplateColumns: `repeat(${rowCols}, minmax(0, 1fr))` }
-            }
-          >
-            {newsSportsRow.map((ch) => (
-              <button
-                key={`ns-${ch.id}`}
-                type="button"
-                onFocus={() => handlePreviewChannel(ch.id)}
-                onMouseEnter={() => handlePreviewChannel(ch.id)}
-                onClick={() => onWatchLive(ch)}
-                className={`tv-card group flex cursor-pointer flex-col overflow-hidden rounded-2xl border border-outline bg-surface-container text-left transition-transform duration-150 hover:scale-[1.03] hover:border-primary focus:scale-[1.03] focus:outline-none focus-visible:ring-[3px] focus-visible:ring-primary ${
-                  compactScroll ? 'w-[240px] shrink-0' : 'h-full'
-                }`}
-              >
-                <div className="aspect-video w-full">
-                  <ChannelArtwork channel={ch} showLiveBadge showSourceBadge />
-                </div>
-                <div className="flex flex-col gap-1 p-3.5 sm:p-4">
-                  <span className="font-label text-xs font-semibold text-primary">
-                    {ch.category} · CH {ch.number}
-                  </span>
-                  <span className="truncate font-headline text-base font-semibold text-on-surface sm:text-lg">
-                    {ch.name}
-                  </span>
-                  <span className="truncate font-body text-xs text-on-surface-variant sm:text-sm">
-                    {ch.currentShow}
-                  </span>
-                </div>
-              </button>
-            ))}
-          </div>
+          {viewMode === 'list' ? (
+            <div className="flex flex-col gap-2.5">
+              {newsSportsRow.map((ch) => (
+                <ChannelListRow
+                  key={`ns-list-${ch.id}`}
+                  channel={ch}
+                  isSelected={ch.id === heroChannel.id}
+                  onPrimaryClick={() => onWatchLive(ch)}
+                  onFocusItem={() => handlePreviewChannel(ch.id)}
+                  onMouseEnterItem={() => handlePreviewChannel(ch.id)}
+                  onOpenDetail={() => onOpenDetail(ch.id)}
+                />
+              ))}
+            </div>
+          ) : (
+            <div
+              className={
+                compactScroll ? 'flex gap-4 overflow-x-auto pb-2' : 'grid items-stretch gap-5'
+              }
+              style={
+                compactScroll
+                  ? undefined
+                  : { gridTemplateColumns: `repeat(${rowCols}, minmax(0, 1fr))` }
+              }
+            >
+              {newsSportsRow.map((ch) => (
+                <button
+                  key={`ns-${ch.id}`}
+                  type="button"
+                  onFocus={() => handlePreviewChannel(ch.id)}
+                  onMouseEnter={() => handlePreviewChannel(ch.id)}
+                  onClick={() => onWatchLive(ch)}
+                  className={`cv-auto-card tv-card group flex cursor-pointer flex-col overflow-hidden rounded-2xl border border-outline bg-surface-container text-left transition-transform duration-150 hover:scale-[1.03] hover:border-primary focus:scale-[1.03] focus:outline-none focus-visible:ring-[3px] focus-visible:ring-primary ${
+                    compactScroll ? 'w-[240px] shrink-0' : 'h-full'
+                  }`}
+                >
+                  <div className="aspect-video w-full">
+                    <ChannelArtwork channel={ch} showLiveBadge showSourceBadge />
+                  </div>
+                  <div className="flex flex-col gap-1 p-3.5 sm:p-4">
+                    <span className="font-label text-xs font-semibold text-primary">
+                      {ch.category} · CH {ch.number}
+                    </span>
+                    <span className="truncate font-headline text-base font-semibold text-on-surface sm:text-lg">
+                      {ch.name}
+                    </span>
+                    <span className="truncate font-body text-xs text-on-surface-variant sm:text-sm">
+                      {ch.currentShow}
+                    </span>
+                  </div>
+                </button>
+              ))}
+            </div>
+          )}
         </section>
       )}
 
@@ -541,44 +617,60 @@ export function HomeView({
           >
             Shows, Documentaries &amp; Family
           </h2>
-          <div
-            className={
-              compactScroll ? 'flex gap-4 overflow-x-auto pb-2' : 'grid items-stretch gap-5'
-            }
-            style={
-              compactScroll
-                ? undefined
-                : { gridTemplateColumns: `repeat(${rowCols}, minmax(0, 1fr))` }
-            }
-          >
-            {entertainmentKidsRow.map((ch) => (
-              <button
-                key={`ek-${ch.id}`}
-                type="button"
-                onFocus={() => handlePreviewChannel(ch.id)}
-                onMouseEnter={() => handlePreviewChannel(ch.id)}
-                onClick={() => onOpenDetail(ch.id)}
-                className={`tv-card group flex cursor-pointer flex-col overflow-hidden rounded-2xl border border-outline bg-surface-container text-left transition-transform duration-150 hover:scale-[1.03] hover:border-primary focus:scale-[1.03] focus:outline-none focus-visible:ring-[3px] focus-visible:ring-primary ${
-                  compactScroll ? 'w-[240px] shrink-0' : 'h-full'
-                }`}
-              >
-                <div className="aspect-video w-full">
-                  <ChannelArtwork channel={ch} showSourceBadge />
-                </div>
-                <div className="flex flex-col gap-1 p-3.5 sm:p-4">
-                  <span className="font-label text-xs font-semibold text-primary">
-                    {ch.category} · CH {ch.number}
-                  </span>
-                  <span className="truncate font-headline text-base font-semibold text-on-surface sm:text-lg">
-                    {ch.name}
-                  </span>
-                  <span className="truncate font-body text-xs text-on-surface-variant sm:text-sm">
-                    {ch.currentShow}
-                  </span>
-                </div>
-              </button>
-            ))}
-          </div>
+          {viewMode === 'list' ? (
+            <div className="flex flex-col gap-2.5">
+              {entertainmentKidsRow.map((ch) => (
+                <ChannelListRow
+                  key={`ek-list-${ch.id}`}
+                  channel={ch}
+                  isSelected={ch.id === heroChannel.id}
+                  onPrimaryClick={() => onWatchLive(ch)}
+                  onFocusItem={() => handlePreviewChannel(ch.id)}
+                  onMouseEnterItem={() => handlePreviewChannel(ch.id)}
+                  onOpenDetail={() => onOpenDetail(ch.id)}
+                />
+              ))}
+            </div>
+          ) : (
+            <div
+              className={
+                compactScroll ? 'flex gap-4 overflow-x-auto pb-2' : 'grid items-stretch gap-5'
+              }
+              style={
+                compactScroll
+                  ? undefined
+                  : { gridTemplateColumns: `repeat(${rowCols}, minmax(0, 1fr))` }
+              }
+            >
+              {entertainmentKidsRow.map((ch) => (
+                <button
+                  key={`ek-${ch.id}`}
+                  type="button"
+                  onFocus={() => handlePreviewChannel(ch.id)}
+                  onMouseEnter={() => handlePreviewChannel(ch.id)}
+                  onClick={() => onOpenDetail(ch.id)}
+                  className={`cv-auto-card tv-card group flex cursor-pointer flex-col overflow-hidden rounded-2xl border border-outline bg-surface-container text-left transition-transform duration-150 hover:scale-[1.03] hover:border-primary focus:scale-[1.03] focus:outline-none focus-visible:ring-[3px] focus-visible:ring-primary ${
+                    compactScroll ? 'w-[240px] shrink-0' : 'h-full'
+                  }`}
+                >
+                  <div className="aspect-video w-full">
+                    <ChannelArtwork channel={ch} showSourceBadge />
+                  </div>
+                  <div className="flex flex-col gap-1 p-3.5 sm:p-4">
+                    <span className="font-label text-xs font-semibold text-primary">
+                      {ch.category} · CH {ch.number}
+                    </span>
+                    <span className="truncate font-headline text-base font-semibold text-on-surface sm:text-lg">
+                      {ch.name}
+                    </span>
+                    <span className="truncate font-body text-xs text-on-surface-variant sm:text-sm">
+                      {ch.currentShow}
+                    </span>
+                  </div>
+                </button>
+              ))}
+            </div>
+          )}
         </section>
       )}
     </div>

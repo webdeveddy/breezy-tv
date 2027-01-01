@@ -71,6 +71,55 @@ html.tv-mode [data-tv-zone="rail"] button:focus svg,
   color: #141000 !important;
 }
 
+/* High-visibility Gold fill on focused video player menu & drawer buttons so they pop unmistakably over bright video */
+html.keyboard-nav :where([data-player-topbar="true"], [data-player-controls="true"], [data-player-drawer="true"], [data-player-error="true"]) button:focus,
+html.tv-mode :where([data-player-topbar="true"], [data-player-controls="true"], [data-player-drawer="true"], [data-player-error="true"]) button:focus,
+:where([data-player-topbar="true"], [data-player-controls="true"], [data-player-drawer="true"], [data-player-error="true"]) button:focus-visible {
+  background-color: #ffb800 !important;
+  color: #141000 !important;
+  border-color: #fff3c4 !important;
+  outline: 3px solid #fff3c4 !important;
+  outline-offset: 2px !important;
+  box-shadow:
+    0 0 0 2px #0b0d12,
+    0 0 20px rgba(255, 184, 0, 0.65) !important;
+}
+
+html.keyboard-nav :where([data-player-topbar="true"], [data-player-controls="true"], [data-player-drawer="true"], [data-player-error="true"]) button:focus svg,
+html.tv-mode :where([data-player-topbar="true"], [data-player-controls="true"], [data-player-drawer="true"], [data-player-error="true"]) button:focus svg,
+:where([data-player-topbar="true"], [data-player-controls="true"], [data-player-drawer="true"], [data-player-error="true"]) button:focus-visible svg {
+  color: #141000 !important;
+}
+
+/* High-visibility Gold focus inside the In-Player TV Guide */
+html.keyboard-nav [data-inplayer-guide="true"] button:not([data-guide-channel="true"]):focus,
+html.tv-mode [data-inplayer-guide="true"] button:not([data-guide-channel="true"]):focus,
+[data-inplayer-guide="true"] button:not([data-guide-channel="true"]):focus-visible {
+  background-color: #ffb800 !important;
+  color: #141000 !important;
+  border-color: #fff3c4 !important;
+  outline: 3px solid #fff3c4 !important;
+  outline-offset: 2px !important;
+}
+
+html.keyboard-nav [data-inplayer-guide="true"] button:not([data-guide-channel="true"]):focus svg,
+html.tv-mode [data-inplayer-guide="true"] button:not([data-guide-channel="true"]):focus svg,
+[data-inplayer-guide="true"] button:not([data-guide-channel="true"]):focus-visible svg {
+  color: #141000 !important;
+}
+
+html.keyboard-nav [data-inplayer-guide="true"] button[data-guide-channel="true"]:focus,
+html.tv-mode [data-inplayer-guide="true"] button[data-guide-channel="true"]:focus,
+[data-inplayer-guide="true"] button[data-guide-channel="true"]:focus-visible {
+  background-color: #261f0b !important;
+  border-color: #ffb800 !important;
+  outline: 3.5px solid #ffb800 !important;
+  outline-offset: 2px !important;
+  box-shadow:
+    0 0 0 2px #0b0d12,
+    0 0 20px rgba(255, 184, 0, 0.45) !important;
+}
+
 .tv-focus-card {
   will-change: transform;
   box-shadow:
@@ -189,6 +238,17 @@ html.tv-mode .tv-rail {
 
 html.tv-mode .tv-rail::-webkit-scrollbar {
   display: none;
+}
+
+/* Browser paint & layout virtualization for long auto-loaded channel grids & lists */
+.cv-auto-card {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 250px;
+}
+
+.cv-auto-row {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 84px;
 }
 
 @media (prefers-reduced-motion: reduce) {

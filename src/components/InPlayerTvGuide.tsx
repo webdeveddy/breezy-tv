@@ -1,9 +1,12 @@
-import { memo, useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
 import { Play, Radio, Search, X } from 'lucide-react';
 import type { LiveChannel } from '../data/catalog';
+import { useAutoLoadMore } from '../hooks/useAutoLoadMore';
 import { MAIN_CATEGORIES, type MainCategory } from '../services/categoryNormalizer';
 import { mapKeyboardEventToFireAction, type FireRemoteAction } from '../services/fireTvRemote';
 import { isLogoFailed, markLogoFailed } from '../services/m3uParser';
+import { getAutocompleteSuggestions } from '../services/smartSearchEngine';
+import { AutoLoadSentinel } from './ChannelListRow';
 
 interface InPlayerTvGuideProps {
   channels: LiveChannel[];
@@ -20,7 +23,7 @@ const GuideChannelThumb = memo(function GuideChannelThumb({ channel }: { channel
 
   if (channel.logo && !failed) {
     return (
-      <span className="flex h-10 w-10 shrink-0 items-center justify-center overflow-hidden rounded-lg border border-outline bg-surface-container-high p-1">
+      <span className="flex h-12 w-12 shrink-0 items-center justify-center overflow-hidden rounded-xl border border-white/15 bg-[#1B2232] p-1.5">
         <img
           src={channel.logo}
           alt=""
@@ -38,7 +41,7 @@ const GuideChannelThumb = memo(function GuideChannelThumb({ channel }: { channel
   }
 
   return (
-    <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg border border-outline bg-surface-container-high font-headline text-xs font-bold text-primary">
+    <span className="flex h-12 w-12 shrink-0 items-center justify-center rounded-xl border border-white/15 bg-[#1B2232] font-headline text-sm font-bold text-[#6AE8FF]">
       {channel.code}
     </span>
   );
@@ -58,15 +61,17 @@ export function InPlayerTvGuide({
 }: InPlayerTvGuideProps) {
   const [activeCategory, setActiveCategory] = useState<'All' | MainCategory>('All');
   const [query, setQuery] = useState('');
-  const [visibleLimit, setVisibleLimit] = useState<number>(() => {
-    const curIdx = channels.findIndex((c) => c.id === currentMediaId);
-    return Math.max(GUIDE_PAGE_STEP, curIdx >= 0 ? curIdx + 20 : GUIDE_PAGE_STEP);
-  });
+  const deferredQuery = useDeferredValue(query);
 
   const panelRef = useRef<HTMLElement | null>(null);
   const closeBtnRef = useRef<HTMLButtonElement | null>(null);
   const catRowRef = useRef<HTMLDivElement | null>(null);
   const listRef = useRef<HTMLDivElement | null>(null);
+
+  const initialChannelMin = useMemo(() => {
+    const curIdx = channels.findIndex((c) => c.id === currentMediaId);
+    return Math.max(GUIDE_PAGE_STEP, curIdx >= 0 ? curIdx + 20 : GUIDE_PAGE_STEP);
+  }, [channels, currentMediaId]);
 
   const categoryCounts = useMemo(() => {
     const map = new Map<string, number>();
@@ -90,8 +95,13 @@ export function InPlayerTvGuide({
     return list;
   }, [categoryCounts, channels.length]);
 
+  const guideAutocomplete = useMemo(() => {
+    if (!query.trim()) return [];
+    return getAutocompleteSuggestions(channels, query, 5);
+  }, [channels, query]);
+
   const filteredChannels = useMemo(() => {
-    const trimmed = query.trim().toLowerCase();
+    const trimmed = deferredQuery.trim().toLowerCase();
     return channels.filter((ch) => {
       if (activeCategory !== 'All' && ch.mainCategory !== activeCategory) {
         return false;
@@ -104,7 +114,21 @@ export function InPlayerTvGuide({
         ch.subCategory.toLowerCase().includes(trimmed)
       );
     });
-  }, [activeCategory, channels, query]);
+  }, [activeCategory, channels, deferredQuery]);
+
+  const {
+    visibleLimit,
+    hasMore,
+    sentinelRef,
+    handleItemFocusNearEnd,
+  } = useAutoLoadMore({
+    totalCount: filteredChannels.length,
+    pageSize: GUIDE_PAGE_STEP,
+    scrollRootRef: listRef,
+    resetKey: `${activeCategory}:${deferredQuery.trim().toLowerCase()}`,
+    minInitialCount: activeCategory === 'All' && !deferredQuery.trim() ? initialChannelMin : GUIDE_PAGE_STEP,
+    focusLeadItems: 8,
+  });
 
   const renderedChannels = useMemo(
     () => filteredChannels.slice(0, visibleLimit),
@@ -299,32 +323,44 @@ export function InPlayerTvGuide({
     };
   }, [isTvMode, onClose]);
 
+  const currentChannel = useMemo(
+    () => channels.find((c) => c.id === currentMediaId) ?? null,
+    [channels, currentMediaId]
+  );
+
   return (
     <aside
       ref={panelRef}
       data-inplayer-guide="true"
       aria-label="Live TV Guide Overlay"
       onClick={(e) => e.stopPropagation()}
-      className="fixed inset-x-0 bottom-0 z-40 flex h-[72dvh] flex-col border-t border-outline bg-[#0B0D12]/94 text-on-surface shadow-2xl backdrop-blur-xl sm:inset-y-0 sm:right-0 sm:left-auto sm:h-full sm:w-[440px] sm:max-w-[88vw] sm:border-t-0 sm:border-l lg:w-[520px]"
+      className="fixed inset-x-0 bottom-0 z-40 flex h-[74dvh] flex-col border-t border-white/15 bg-[#0B0D12] text-white shadow-[0_-12px_48px_rgba(0,0,0,0.9)] sm:inset-y-0 sm:right-0 sm:left-auto sm:h-full sm:w-[460px] sm:max-w-[90vw] sm:border-t-0 sm:border-l sm:shadow-[-16px_0_56px_rgba(0,0,0,0.9)] lg:w-[540px]"
     >
       {/* Guide Header */}
       <div
-        style={{
-          paddingTop: 'calc(var(--safe-top) + 12px)',
-          paddingRight: 'calc(var(--safe-right) + 16px)',
-        }}
-        className="flex shrink-0 items-center justify-between gap-3 border-b border-outline/80 px-4 pb-3"
+        style={
+          isTvMode
+            ? {
+                paddingTop: 'max(calc(var(--safe-top) + 22px), 4.5vh)',
+                paddingRight: 'max(calc(var(--safe-right) + 28px), 3.5vw)',
+              }
+            : {
+                paddingTop: 'calc(var(--safe-top) + 14px)',
+                paddingRight: 'calc(var(--safe-right) + 16px)',
+              }
+        }
+        className="flex shrink-0 items-center justify-between gap-3 border-b border-white/15 bg-[#101521] px-4 pb-3.5"
       >
-        <div className="flex items-center gap-2.5">
-          <span className="flex h-9 w-9 items-center justify-center rounded-xl border border-primary/40 bg-primary/15 text-primary">
-            <Radio className="h-4 w-4" aria-hidden="true" />
+        <div className="flex min-w-0 items-center gap-3">
+          <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-[#00D4FF]/40 bg-[#132234] text-[#00D4FF]">
+            <Radio className="h-5 w-5" aria-hidden="true" />
           </span>
-          <div>
-            <h3 className="font-headline text-base font-bold text-on-surface sm:text-lg">
+          <div className="min-w-0">
+            <h3 className="truncate font-headline text-lg font-bold text-white sm:text-xl">
               Live TV Guide
             </h3>
-            <p className="font-label text-xs text-on-surface-variant tabular-nums">
-              {filteredChannels.length} channels · Playing in background
+            <p className="truncate font-label text-xs font-medium text-white/75 tabular-nums sm:text-sm">
+              {filteredChannels.length} channels · Stream keeps playing
             </p>
           </div>
         </div>
@@ -334,42 +370,74 @@ export function InPlayerTvGuide({
           type="button"
           onClick={onClose}
           aria-label="Close TV Guide"
-          className="inline-flex h-10 cursor-pointer items-center gap-1.5 rounded-full border border-outline bg-surface-container px-3.5 font-label text-xs font-semibold text-on-surface transition-colors hover:border-primary"
+          className="inline-flex min-h-[42px] shrink-0 cursor-pointer items-center gap-1.5 rounded-xl border border-white/25 bg-[#182030] px-4 py-2 font-label text-sm font-semibold text-white whitespace-nowrap transition-colors hover:border-[#00D4FF] hover:bg-[#202B40]"
         >
           <X className="h-4 w-4" aria-hidden="true" />
           <span>Close</span>
         </button>
       </div>
 
-      {/* Quick Filter Input (Non-TV / Desktop & Mobile) */}
+      {/* Currently Watching Context Strip */}
+      {currentChannel && (
+        <div className="flex shrink-0 flex-col gap-0.5 border-b border-white/10 bg-[#131926] px-4 py-2.5">
+          <div className="flex items-center gap-2 font-label text-xs font-semibold text-[#6AE8FF] tabular-nums">
+            <span className="inline-flex items-center gap-1.5 text-white">
+              <span className="h-2 w-2 rounded-full bg-live" aria-hidden="true" />
+              Now Watching
+            </span>
+            <span className="text-white/35" aria-hidden="true">
+              ·
+            </span>
+            <span>CH {currentChannel.number}</span>
+            <span className="text-white/35" aria-hidden="true">
+              ·
+            </span>
+            <span className="truncate text-white">{currentChannel.name}</span>
+          </div>
+          <p className="truncate font-body text-xs text-white/75">{currentChannel.currentShow}</p>
+        </div>
+      )}
+
+      {/* Quick Filter Input + Instant Auto-Complete (Non-TV / Desktop & Mobile) */}
       {!isTvMode && (
-        <div className="shrink-0 border-b border-outline/60 px-4 py-2.5">
+        <div className="flex shrink-0 flex-col gap-2 border-b border-white/10 bg-[#0E131D] px-4 py-2.5">
           <div className="relative flex items-center">
             <Search
-              className="pointer-events-none absolute left-3 h-4 w-4 text-on-surface-variant"
+              className="pointer-events-none absolute left-3.5 h-4 w-4 text-white/60"
               aria-hidden="true"
             />
             <input
               type="search"
               value={query}
-              onChange={(e) => {
-                setQuery(e.target.value);
-                setVisibleLimit(GUIDE_PAGE_STEP);
-              }}
-              placeholder="Filter channels or shows..."
+              onChange={(e) => setQuery(e.target.value)}
+              placeholder="Search channels, shows, or channel #..."
               aria-label="Filter TV guide channels"
-              className="min-h-[40px] w-full rounded-xl border border-outline bg-surface-container-low py-1.5 pr-3 pl-9 font-body text-sm text-on-surface placeholder:text-on-surface-variant/70 focus:outline-none"
+              className="min-h-[42px] w-full rounded-xl border border-white/20 bg-[#151C2A] py-2 pr-3 pl-10 font-body text-sm text-white placeholder:text-white/55 focus:outline-none"
             />
           </div>
+          {guideAutocomplete.length > 0 && (
+            <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5">
+              {guideAutocomplete.map((sug) => (
+                <button
+                  key={sug.id}
+                  type="button"
+                  onClick={() => setQuery(sug.label)}
+                  className="min-h-[34px] shrink-0 cursor-pointer rounded-lg border border-[#00D4FF]/45 bg-[#122233] px-3 py-1 font-label text-xs font-semibold text-[#6AE8FF] whitespace-nowrap transition-colors hover:bg-[#00D4FF] hover:text-[#001F27]"
+                >
+                  {sug.label}
+                </button>
+              ))}
+            </div>
+          )}
         </div>
       )}
 
-      {/* Smart Category Filter Strip */}
+      {/* High-Contrast Category Filter Strip */}
       <div
         ref={catRowRef}
         role="tablist"
         aria-label="TV Guide Categories"
-        className="flex shrink-0 items-center gap-2 overflow-x-auto border-b border-outline/70 px-4 py-2.5"
+        className="flex shrink-0 items-center gap-2 overflow-x-auto border-b border-white/15 bg-[#0F141F] px-4 py-2.5"
       >
         {availableCategories.map((cat) => {
           const selected = activeCategory === cat.id;
@@ -381,31 +449,38 @@ export function InPlayerTvGuide({
               aria-selected={selected}
               onClick={() => {
                 setActiveCategory(cat.id);
-                setVisibleLimit(GUIDE_PAGE_STEP);
                 listRef.current?.scrollTo({ top: 0 });
               }}
-              className={`inline-flex min-h-[36px] shrink-0 cursor-pointer items-center gap-1.5 rounded-full px-3.5 py-1 font-label text-xs font-semibold whitespace-nowrap transition-colors ${
+              className={`inline-flex min-h-[40px] shrink-0 cursor-pointer items-center gap-2 rounded-lg px-3.5 py-1.5 font-label text-sm font-semibold whitespace-nowrap transition-colors ${
                 selected
-                  ? 'bg-primary text-on-primary'
-                  : 'border border-outline bg-surface-container text-on-surface-variant hover:text-on-surface'
+                  ? 'bg-[#00D4FF] font-bold text-[#001F27]'
+                  : 'border border-white/15 bg-[#171E2C] text-white/85 hover:border-[#00D4FF]/60 hover:text-white'
               }`}
             >
               <span>{cat.id}</span>
-              <span className="text-[11px] opacity-75 tabular-nums">{cat.count}</span>
+              <span className={`text-xs tabular-nums ${selected ? 'opacity-80' : 'text-white/55'}`}>
+                {cat.count}
+              </span>
             </button>
           );
         })}
       </div>
 
-      {/* Scrollable Channel & Live Schedule Rows */}
+      {/* Scrollable High-Contrast Channel & Live Schedule Rows */}
       <div
         ref={listRef}
-        style={{ paddingBottom: 'calc(var(--safe-bottom) + 16px)' }}
-        className="flex min-h-0 flex-1 flex-col gap-2 overflow-y-auto px-3 py-3"
+        style={
+          isTvMode
+            ? {
+                paddingRight: 'max(calc(var(--safe-right) + 24px), 3vw)',
+              }
+            : undefined
+        }
+        className="flex min-h-0 flex-1 flex-col gap-2.5 overflow-y-auto px-3.5 py-3.5"
       >
         {renderedChannels.length === 0 ? (
           <div className="flex flex-col items-center justify-center gap-3 py-12 text-center">
-            <p className="font-body text-sm text-on-surface-variant">
+            <p className="font-body text-sm text-white/75">
               No channels match this filter.
             </p>
             <button
@@ -414,13 +489,13 @@ export function InPlayerTvGuide({
                 setActiveCategory('All');
                 setQuery('');
               }}
-              className="min-h-[40px] cursor-pointer rounded-full bg-primary px-5 py-1.5 font-label text-xs font-semibold text-on-primary"
+              className="min-h-[44px] cursor-pointer rounded-xl bg-[#00D4FF] px-5 py-2 font-label text-sm font-bold text-[#001F27]"
             >
               Show All Channels
             </button>
           </div>
         ) : (
-          renderedChannels.map((ch) => {
+          renderedChannels.map((ch, idx) => {
             const isCurrent = ch.id === currentMediaId;
             const nextProgram = ch.programs.find((p) => !p.isLive);
             return (
@@ -429,53 +504,59 @@ export function InPlayerTvGuide({
                 type="button"
                 data-guide-channel="true"
                 data-guide-current={isCurrent ? 'true' : undefined}
+                onFocus={() => handleItemFocusNearEnd(idx)}
                 onClick={() => {
                   onSelectChannel(ch);
                   onClose();
                 }}
-                className={`flex w-full cursor-pointer items-center gap-3 rounded-xl border p-3 text-left transition-colors ${
+                className={`cv-auto-row flex w-full cursor-pointer items-center gap-3.5 rounded-xl border p-3.5 text-left transition-colors ${
                   isCurrent
-                    ? 'border-primary/80 bg-primary/12'
-                    : 'border-outline/80 bg-surface-container/90 hover:border-primary/60 hover:bg-surface-container-high'
+                    ? 'border-[#00D4FF] bg-[#102436]'
+                    : 'border-white/15 bg-[#151B27] hover:border-[#00D4FF]/70 hover:bg-[#1C2434]'
                 }`}
               >
                 <GuideChannelThumb channel={ch} />
 
-                <div className="flex min-w-0 flex-1 flex-col gap-0.5">
+                <div className="flex min-w-0 flex-1 flex-col gap-1">
                   <div className="flex items-center justify-between gap-2">
-                    <div className="flex min-w-0 items-center gap-2">
-                      <span className="shrink-0 font-label text-xs font-bold text-primary tabular-nums">
-                        CH {ch.number}
-                      </span>
-                      <span className="truncate font-headline text-sm font-bold text-on-surface">
-                        {ch.name}
-                      </span>
-                    </div>
+                    <span className="truncate font-headline text-base font-bold text-white">
+                      {ch.name}
+                    </span>
                     {isCurrent ? (
-                      <span className="shrink-0 rounded-full bg-primary px-2 py-0.5 font-label text-[10px] font-bold tracking-wide text-on-primary uppercase">
+                      <span className="shrink-0 font-label text-xs font-bold text-[#00D4FF]">
                         Watching
                       </span>
                     ) : (
-                      <span className="shrink-0 font-label text-[11px] font-medium text-on-surface-variant tabular-nums">
+                      <span className="shrink-0 font-label text-xs font-medium text-white/65 tabular-nums">
                         {ch.timeLeft}
                       </span>
                     )}
                   </div>
 
-                  <div className="truncate font-body text-xs font-medium text-on-surface">
+                  <div className="flex items-center gap-1.5 font-label text-xs font-semibold tabular-nums">
+                    <span className="text-[#6AE8FF]">CH {ch.number}</span>
+                    <span className="text-white/35" aria-hidden="true">
+                      ·
+                    </span>
+                    <span className="truncate text-white/70">{ch.mainCategory}</span>
+                  </div>
+
+                  <div className="truncate font-body text-sm font-medium text-white/95">
+                    <span className="text-white/55">On now: </span>
                     {ch.currentShow}
                   </div>
 
                   {nextProgram && (
-                    <div className="truncate font-body text-[11px] text-on-surface-variant">
-                      Next ({nextProgram.time}): {nextProgram.title}
+                    <div className="truncate font-body text-xs text-white/65">
+                      <span className="text-white/45">Up next ({nextProgram.time}): </span>
+                      {nextProgram.title}
                     </div>
                   )}
 
                   {ch.hasEpg && ch.progress > 0 && (
-                    <div className="mt-1 h-1 w-full overflow-hidden rounded-full bg-surface-container-high">
+                    <div className="mt-1 h-1.5 w-full overflow-hidden rounded-full bg-white/15">
                       <div
-                        className="h-full rounded-full bg-primary"
+                        className="h-full rounded-full bg-[#00D4FF]"
                         style={{ width: `${ch.progress}%` }}
                       />
                     </div>
@@ -484,10 +565,10 @@ export function InPlayerTvGuide({
 
                 {!isCurrent && (
                   <span
-                    className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full border border-outline bg-surface-container-low text-on-surface-variant"
+                    className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-white/20 bg-[#1E2636] text-white"
                     aria-hidden="true"
                   >
-                    <Play className="h-3.5 w-3.5 fill-current" />
+                    <Play className="h-4 w-4 fill-current" />
                   </span>
                 )}
               </button>
@@ -495,15 +576,32 @@ export function InPlayerTvGuide({
           })
         )}
 
-        {filteredChannels.length > renderedChannels.length && (
-          <button
-            type="button"
-            onClick={() => setVisibleLimit((prev) => prev + GUIDE_PAGE_STEP)}
-            className="mt-1 min-h-[44px] w-full cursor-pointer rounded-xl border border-outline bg-surface-container py-2.5 font-label text-xs font-semibold text-on-surface hover:border-primary"
-          >
-            Load More Channels ({filteredChannels.length - renderedChannels.length} more)
-          </button>
-        )}
+        <AutoLoadSentinel
+          sentinelRef={sentinelRef}
+          hasMore={hasMore}
+          shownCount={renderedChannels.length}
+          totalCount={filteredChannels.length}
+        />
+      </div>
+
+      {/* Clear Bottom Navigation Legend */}
+      <div
+        style={
+          isTvMode
+            ? {
+                paddingBottom: 'max(calc(var(--safe-bottom) + 18px), 3.5vh)',
+                paddingRight: 'max(calc(var(--safe-right) + 24px), 3vw)',
+              }
+            : { paddingBottom: 'max(calc(var(--safe-bottom) + 10px), 10px)' }
+        }
+        aria-hidden="true"
+        className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-t border-white/15 bg-[#101521] px-4 pt-2.5 font-label text-xs text-white/70"
+      >
+        <span>
+          {isTvMode
+            ? 'Up/Down Browse · Left/Right Categories · OK Watch · Back Close'
+            : 'Tap any channel to switch immediately · Back / Esc to close'}
+        </span>
       </div>
     </aside>
   );

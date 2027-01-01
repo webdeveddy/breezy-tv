@@ -299,15 +299,30 @@ export default function App() {
     }
   }, [settings]);
 
-  // Idle-preload PlayerOverlay (HLS.js) and LiveTvView chunks right after first paint
-  // so selecting any channel or Live TV on Firestick opens instantaneously with zero chunk wait.
+  // Idle-preload PlayerOverlay (HLS.js) and main navigation screens right after first paint
+  // so switching tabs or opening any stream on Firestick / mobile is instantaneous.
   useEffect(() => {
-    const preload = () => {
+    const preloadPrimary = () => {
       void import('./components/PlayerOverlay');
       void import('./components/LiveTvView');
     };
-    const timer = window.setTimeout(preload, 550);
-    return () => window.clearTimeout(timer);
+    const preloadSecondary = () => {
+      void import('./components/SearchView');
+      void import('./components/MoviesView');
+      void import('./components/SeriesView');
+      void import('./components/FavoritesView');
+    };
+    const t1 = window.setTimeout(preloadPrimary, 400);
+    const t2 = window.setTimeout(preloadSecondary, 1200);
+    return () => {
+      window.clearTimeout(t1);
+      window.clearTimeout(t2);
+    };
+  }, []);
+
+  const handleManualSearchQueryChange = useCallback((next: string) => {
+    setLastVoiceSource('manual');
+    setSearchQuery(next);
   }, []);
 
   const handleNavigate = useCallback((nextRoute: NavRoute) => {
@@ -1286,10 +1301,7 @@ export default function App() {
                   query={searchQuery}
                   voiceSearchNonce={voiceSearchNonce}
                   lastVoiceSource={lastVoiceSource}
-                  onQueryChange={(next) => {
-                    setLastVoiceSource('manual');
-                    setSearchQuery(next);
-                  }}
+                  onQueryChange={handleManualSearchQueryChange}
                   onActivateVoiceSearch={handleActivateVoiceSearch}
                   onOpenDetail={handleOpenDetail}
                   onWatchLive={handleWatchLive}

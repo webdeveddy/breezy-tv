@@ -1,8 +1,11 @@
-import { useMemo, useState } from 'react';
+import { memo, useMemo, useState } from 'react';
 import { Bookmark, Check, Film, Play, SlidersHorizontal } from 'lucide-react';
 import type { LiveChannel } from '../data/catalog';
+import { useAutoLoadMore } from '../hooks/useAutoLoadMore';
+import { useBrowseViewMode } from '../hooks/useBrowseViewMode';
 import type { AdaptiveLayoutState } from '../services/windowClassEngine';
 import { ChannelArtwork } from './ChannelArtwork';
+import { AutoLoadSentinel, ChannelListRow, ViewModeToggle } from './ChannelListRow';
 
 interface MoviesViewProps {
   layout: AdaptiveLayoutState;
@@ -17,23 +20,78 @@ interface MoviesViewProps {
 
 const GENRES = [
   'All Movies',
-  'Action & Thriller',
+  'Action',
+  'Thriller & Suspense',
   'Comedy',
-  'Sci-Fi & Horror',
-  'Classics & Drama',
-  'Western & Indie',
+  'Drama',
+  'Horror',
+  'Sci-Fi & Fantasy',
+  'Romance',
+  'Crime & Mystery',
+  'Adventure & Family',
+  'Animation & Anime',
+  'Western',
+  'War & History',
+  'Documentary',
+  'Classics & Retro',
+  'Indie & Foreign',
+  'Music & Musical',
 ] as const;
 
-function matchesMovieSubGenre(channel: LiveChannel, filter: (typeof GENRES)[number]): boolean {
-  if (filter === 'All Movies') return true;
-  const hay = `${channel.name} ${channel.groupTitle ?? ''} ${channel.currentShow} ${channel.description}`.toLowerCase();
-  if (filter === 'Action & Thriller') return /\b(action|thriller|crime|spy|war|martial|chase|suspense)\b/.test(hay);
-  if (filter === 'Comedy') return /\b(comedy|funny|laugh|romcom|sitcom|humor)\b/.test(hay);
-  if (filter === 'Sci-Fi & Horror') return /\b(sci-fi|scifi|horror|terror|ghost|alien|monster|fantasy|supernatural)\b/.test(hay);
-  if (filter === 'Classics & Drama') return /\b(classic|drama|retro|vintage|romance|hallmark|noir|golden)\b/.test(hay);
-  if (filter === 'Western & Indie') return /\b(western|indie|cowboy|festival|arthouse|cinema)\b/.test(hay);
-  return true;
-}
+type MovieGenre = (typeof GENRES)[number];
+
+const MOVIE_GENRE_PATTERNS: readonly [Exclude<MovieGenre, 'All Movies'>, RegExp][] = [
+  ['Action', /\b(action|martial|kung fu|blockbuster|combat|hero|superhero|chase)\b/],
+  ['Thriller & Suspense', /\b(thriller|suspense|spy|espionage|noir|heist|psycho)\b/],
+  ['Comedy', /\b(comedy|funny|laugh|rom-?com|sitcom|humor|parody)\b/],
+  ['Drama', /\b(drama|prestige|award|oscar|biography|biopic|emotional)\b/],
+  ['Horror', /\b(horror|terror|ghost|zombie|slasher|monster|scary|chiller|supernatural|vampire)\b/],
+  ['Sci-Fi & Fantasy', /\b(sci-?fi|scifi|fantasy|alien|space|cyber|future|magic|dystopia)\b/],
+  ['Romance', /\b(romance|romantic|rom-?com|love|hallmark|lifetime|wedding)\b/],
+  ['Crime & Mystery', /\b(crime|mystery|detective|gangster|mafia|police|murder|investigation)\b/],
+  ['Adventure & Family', /\b(adventure|family|kids|holiday|christmas|pixar|disney|quest)\b/],
+  ['Animation & Anime', /\b(animation|animated|anime|cartoon|toon|manga)\b/],
+  ['Western', /\b(western|cowboy|frontier|outlaw|wild west)\b/],
+  ['War & History', /\b(war|military|battle|history|historical|epic|wwii)\b/],
+  ['Documentary', /\b(doc|documentary|true story|nature|biography)\b/],
+  ['Classics & Retro', /\b(classic|retro|vintage|noir|golden age|50s|60s|70s|80s|90s|tcm|oldies)\b/],
+  ['Indie & Foreign', /\b(indie|foreign|world|festival|arthouse|criterion|sundance|mubi|french|spanish|bollywood|asian)\b/],
+  ['Music & Musical', /\b(music|musical|concert|opera|rock|hip-?hop|dance)\b/],
+];
+
+const MovieGridCard = memo(function MovieGridCard({
+  channel,
+  onOpenDetail,
+  onFocusItem,
+}: {
+  channel: LiveChannel;
+  onOpenDetail: (id: string) => void;
+  onFocusItem: () => void;
+}) {
+  return (
+    <button
+      type="button"
+      onClick={() => onOpenDetail(channel.id)}
+      onFocus={onFocusItem}
+      className="cv-auto-card tv-card group flex h-full cursor-pointer flex-col overflow-hidden rounded-2xl border border-outline bg-surface-container text-left transition-transform duration-150 hover:scale-[1.03] hover:border-primary focus:scale-[1.03] focus:outline-none focus-visible:ring-[3px] focus-visible:ring-primary"
+    >
+      <div className="aspect-video w-full">
+        <ChannelArtwork channel={channel} showLiveBadge showSourceBadge />
+      </div>
+      <div className="flex flex-col gap-1 p-4">
+        <span className="font-label text-xs font-semibold text-primary tabular-nums">
+          CH {channel.number} · {channel.timeLeft}
+        </span>
+        <span className="truncate font-headline text-lg font-semibold text-on-surface">
+          {channel.name}
+        </span>
+        <span className="truncate font-body text-sm text-on-surface-variant">
+          {channel.currentShow}
+        </span>
+      </div>
+    </button>
+  );
+});
 
 export function MoviesView({
   layout,
@@ -46,18 +104,46 @@ export function MoviesView({
   onOpenSourcesSettings,
 }: MoviesViewProps) {
   const pageSize = layout.isLowRam ? 16 : 24;
-  const [activeGenre, setActiveGenre] = useState<(typeof GENRES)[number]>('All Movies');
-  const [visibleLimit, setVisibleLimit] = useState<number>(pageSize);
+  const [activeGenre, setActiveGenre] = useState<MovieGenre>('All Movies');
+  const { viewMode, setViewMode } = useBrowseViewMode();
 
   const allMovieChannels = useMemo(
-    () => liveChannels.filter((c) => c.category === 'Movies'),
+    () => liveChannels.filter((c) => c.category === 'Movies' || c.mainCategory === 'Movies'),
     [liveChannels]
   );
 
-  const filteredMovies = useMemo(
-    () => allMovieChannels.filter((c) => matchesMovieSubGenre(c, activeGenre)),
-    [activeGenre, allMovieChannels]
-  );
+  // Single-pass genre bucketing so switching genre tabs is O(1) instant
+  const channelsByGenre = useMemo(() => {
+    const map = new Map<MovieGenre, LiveChannel[]>();
+    map.set('All Movies', allMovieChannels);
+    for (const [genre] of MOVIE_GENRE_PATTERNS) {
+      map.set(genre, []);
+    }
+    for (let i = 0; i < allMovieChannels.length; i += 1) {
+      const ch = allMovieChannels[i];
+      const hay = `${ch.name} ${ch.subCategory} ${ch.groupTitle ?? ''} ${ch.currentShow} ${ch.description}`.toLowerCase();
+      for (let g = 0; g < MOVIE_GENRE_PATTERNS.length; g += 1) {
+        const [genre, regex] = MOVIE_GENRE_PATTERNS[g];
+        if (regex.test(hay)) {
+          map.get(genre)!.push(ch);
+        }
+      }
+    }
+    return map;
+  }, [allMovieChannels]);
+
+  const filteredMovies = channelsByGenre.get(activeGenre) ?? allMovieChannels;
+
+  const {
+    visibleLimit,
+    hasMore,
+    sentinelRef,
+    handleItemFocusNearEnd,
+  } = useAutoLoadMore({
+    totalCount: filteredMovies.length,
+    pageSize,
+    resetKey: activeGenre,
+  });
 
   const renderedMovies = useMemo(
     () => filteredMovies.slice(0, visibleLimit),
@@ -155,39 +241,57 @@ export function MoviesView({
         </div>
       </section>
 
-      {/* 2. Movie Sub-Genre Filters */}
-      <section aria-label="Movie Genres" className="flex flex-wrap items-center justify-between gap-3">
-        <div role="tablist" aria-label="Filter movie channels" className="flex flex-wrap items-center gap-2">
+      {/* 2. All Popular Movie Genres + View Mode Toggle */}
+      <section aria-label="Movie Genres" className="flex flex-col gap-2.5">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <span className="font-label text-xs font-bold tracking-wider text-on-surface-variant uppercase">
+            Popular Movie Genres
+          </span>
+          <div className="flex items-center gap-3">
+            <span className="font-body text-sm font-medium text-on-surface-variant tabular-nums">
+              {filteredMovies.length} {filteredMovies.length === 1 ? 'channel' : 'channels'}
+            </span>
+            <ViewModeToggle mode={viewMode} onChange={setViewMode} compact />
+          </div>
+        </div>
+        <div
+          role="tablist"
+          aria-label="Filter movie channels"
+          className="flex items-center gap-2 overflow-x-auto pb-1"
+        >
           {GENRES.map((genre) => {
             const active = activeGenre === genre;
+            const count = channelsByGenre.get(genre)?.length ?? 0;
             return (
               <button
                 key={genre}
                 type="button"
                 role="tab"
                 aria-selected={active}
-                onClick={() => {
-                  setActiveGenre(genre);
-                  setVisibleLimit(pageSize);
-                }}
-                className={`min-h-[44px] cursor-pointer rounded-full px-5 py-2 font-label text-sm font-semibold transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-primary sm:text-base whitespace-nowrap ${
+                onClick={() => setActiveGenre(genre)}
+                className={`inline-flex min-h-[42px] shrink-0 cursor-pointer items-center gap-1.5 rounded-full px-4 py-1.5 font-label text-sm font-semibold transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-primary whitespace-nowrap ${
                   active
                     ? 'bg-primary text-on-primary'
-                    : 'border border-outline bg-surface-container text-on-surface-variant hover:text-on-surface'
+                    : count === 0
+                      ? 'border border-outline/60 bg-surface-container/60 text-on-surface-variant/65 hover:text-on-surface'
+                      : 'border border-outline bg-surface-container text-on-surface-variant hover:text-on-surface'
                 }`}
               >
-                {genre}
+                <span>{genre}</span>
+                <span
+                  className={`text-xs tabular-nums ${
+                    active ? 'text-on-primary/80' : 'text-on-surface-variant/75'
+                  }`}
+                >
+                  {count}
+                </span>
               </button>
             );
           })}
         </div>
-
-        <span className="font-body text-sm font-medium text-on-surface-variant tabular-nums">
-          {filteredMovies.length} {filteredMovies.length === 1 ? 'channel' : 'channels'}
-        </span>
       </section>
 
-      {/* 3. Live Movie Channels Grid */}
+      {/* 3. Live Movie Channels (Grid or List View with Auto-Load) */}
       {renderedMovies.length === 0 ? (
         <div className="flex flex-col items-center gap-4 rounded-2xl border border-outline bg-surface-container p-10 text-center">
           <p className="font-body text-base text-on-surface-variant">
@@ -201,6 +305,25 @@ export function MoviesView({
             Show All Movies
           </button>
         </div>
+      ) : viewMode === 'list' ? (
+        <section aria-label="Live Movie Channels" className="flex flex-col gap-2.5">
+          {renderedMovies.map((ch, idx) => (
+            <ChannelListRow
+              key={ch.id}
+              channel={ch}
+              onPrimaryClick={() => onWatchLive(ch)}
+              onFocusItem={() => handleItemFocusNearEnd(idx)}
+              onOpenDetail={() => onOpenDetail(ch.id)}
+            />
+          ))}
+          <AutoLoadSentinel
+            sentinelRef={sentinelRef}
+            hasMore={hasMore}
+            shownCount={renderedMovies.length}
+            totalCount={filteredMovies.length}
+            label="movie channels"
+          />
+        </section>
       ) : (
         <>
           <section
@@ -210,42 +333,23 @@ export function MoviesView({
               gridTemplateColumns: `repeat(${Math.max(1, Math.min(layout.cardColumns, 4))}, minmax(0, 1fr))`,
             }}
           >
-            {renderedMovies.map((ch) => (
-              <button
+            {renderedMovies.map((ch, idx) => (
+              <MovieGridCard
                 key={ch.id}
-                type="button"
-                onClick={() => onOpenDetail(ch.id)}
-                className="tv-card group flex h-full cursor-pointer flex-col overflow-hidden rounded-2xl border border-outline bg-surface-container text-left transition-transform duration-150 hover:scale-[1.03] hover:border-primary focus:scale-[1.03] focus:outline-none focus-visible:ring-[3px] focus-visible:ring-primary"
-              >
-                <div className="aspect-video w-full">
-                  <ChannelArtwork channel={ch} showLiveBadge showSourceBadge />
-                </div>
-                <div className="flex flex-col gap-1 p-4">
-                  <span className="font-label text-xs font-semibold text-primary tabular-nums">
-                    CH {ch.number} · {ch.timeLeft}
-                  </span>
-                  <span className="truncate font-headline text-lg font-semibold text-on-surface">
-                    {ch.name}
-                  </span>
-                  <span className="truncate font-body text-sm text-on-surface-variant">
-                    {ch.currentShow}
-                  </span>
-                </div>
-              </button>
+                channel={ch}
+                onOpenDetail={onOpenDetail}
+                onFocusItem={() => handleItemFocusNearEnd(idx)}
+              />
             ))}
           </section>
 
-          {filteredMovies.length > renderedMovies.length && (
-            <div className="flex justify-center pt-1">
-              <button
-                type="button"
-                onClick={() => setVisibleLimit((prev) => prev + pageSize)}
-                className="min-h-[48px] cursor-pointer rounded-full border border-outline bg-surface-container px-8 py-3 font-label text-sm font-semibold text-on-surface transition-colors hover:border-primary focus:outline-none focus-visible:ring-2 focus-visible:ring-primary"
-              >
-                Load More Movie Channels ({filteredMovies.length - renderedMovies.length} remaining)
-              </button>
-            </div>
-          )}
+          <AutoLoadSentinel
+            sentinelRef={sentinelRef}
+            hasMore={hasMore}
+            shownCount={renderedMovies.length}
+            totalCount={filteredMovies.length}
+            label="movie channels"
+          />
         </>
       )}
     </div>
