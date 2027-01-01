@@ -16,7 +16,7 @@ interface VoiceSearchModalProps {
 }
 
 const EXAMPLE_COMMANDS = [
-  'Play Solaris Drift',
+  'Watch Pluto TV',
   'Watch News',
   'Open Live TV',
   'Search Sports',

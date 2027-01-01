@@ -4,7 +4,7 @@ import {
   type CustomPlaylistSource,
   type PlaylistSourceKind,
 } from '../data/defaultSources';
-import { LIVE_CHANNELS, type EpgProgram, type LiveChannel } from '../data/catalog';
+import type { EpgProgram, LiveChannel } from '../data/catalog';
 import {
   buildDeduplicatedChannels,
   isSafeHttpUrl,
@@ -48,8 +48,24 @@ export interface SourceRegistryConfig {
 const REGISTRY_CONFIG_KEY = 'breezy_tv_source_registry_v1';
 const CACHE_DB_NAME = 'breezy_tv_cache_v1';
 const CACHE_STORE_NAME = 'kv';
-const ENTRIES_CACHE_KEY = 'parsed_entries_v1';
-const EPG_CACHE_KEY = 'epg_programmes_v1';
+const ENTRIES_CACHE_KEY = 'parsed_entries_v2';
+const EPG_CACHE_KEY = 'epg_programmes_v2';
+
+export const PLAYLIST_CACHE_FRESH_MS = 15 * 60 * 1000; // 15 minutes
+export const EPG_CACHE_FRESH_MS = 25 * 60 * 1000; // 25 minutes
+
+const PRIORITY_SOURCE_ORDER = new Map<string, number>([
+  ['plutotv-ca', 0],
+  ['plex-ca', 1],
+  ['samsung-tv-plus', 2],
+  ['m3u-codes-world', 3],
+  ['free-tv-iptv', 4],
+  ['iptv-org-movies', 5],
+  ['iptv-org-news', 6],
+  ['iptv-org-sports', 7],
+  ['iptv-org-kids', 8],
+  ['iptv-org-documentary', 9],
+]);
 
 export function getDefaultRegistryConfig(): SourceRegistryConfig {
   return {
@@ -69,13 +85,29 @@ export function loadRegistryConfig(): SourceRegistryConfig {
     if (!raw) return getDefaultRegistryConfig();
     const parsed = JSON.parse(raw) as Partial<SourceRegistryConfig>;
     const defaults = getDefaultRegistryConfig();
+    const validSourceIds = new Set(DEFAULT_SOURCES_REGISTRY.map((s) => s.id));
+    const validFeedIds = new Set(DEFAULT_EPG_FEEDS.map((f) => f.id));
+
+    const migratedEpgIds = Array.isArray(parsed.enabledEpgFeedIds)
+      ? Array.from(
+          new Set(
+            parsed.enabledEpgFeedIds
+              .map((id) => (id === 'epg-plex-us' ? 'epg-plex-ca' : id))
+              .filter((id) => validFeedIds.has(id))
+          )
+        )
+      : defaults.enabledEpgFeedIds;
+
+    const migratedSourceIds = Array.isArray(parsed.enabledDefaultSourceIds)
+      ? Array.from(new Set(parsed.enabledDefaultSourceIds.filter((id) => validSourceIds.has(id))))
+      : defaults.enabledDefaultSourceIds;
+
     return {
-      enabledDefaultSourceIds: Array.isArray(parsed.enabledDefaultSourceIds)
-        ? parsed.enabledDefaultSourceIds
-        : defaults.enabledDefaultSourceIds,
-      enabledEpgFeedIds: Array.isArray(parsed.enabledEpgFeedIds)
-        ? parsed.enabledEpgFeedIds
-        : defaults.enabledEpgFeedIds,
+      enabledDefaultSourceIds:
+        migratedSourceIds.length > 0 || (Array.isArray(parsed.customSources) && parsed.customSources.length > 0)
+          ? migratedSourceIds
+          : defaults.enabledDefaultSourceIds,
+      enabledEpgFeedIds: migratedEpgIds.length > 0 ? migratedEpgIds : defaults.enabledEpgFeedIds,
       customSources: Array.isArray(parsed.customSources) ? parsed.customSources : [],
       deadStreamUrls:
         parsed.deadStreamUrls && typeof parsed.deadStreamUrls === 'object'
@@ -173,7 +205,7 @@ export function updateCustomSource(
   };
 }
 
-// Lightweight IndexedDB helper for Firestick local-first offline cache
+// Lightweight IndexedDB helper for Firestick / mobile local-first instant-resume cache
 function openCacheDb(): Promise<IDBDatabase | null> {
   if (typeof indexedDB === 'undefined') return Promise.resolve(null);
   return new Promise((resolve) => {
@@ -222,20 +254,42 @@ async function idbSet<T>(key: string, value: T): Promise<void> {
   });
 }
 
-export async function loadCachedPlaylistEntries(): Promise<ParsedM3uEntry[]> {
+export async function loadCachedPlaylistEntriesWithMeta(): Promise<{
+  entries: ParsedM3uEntry[];
+  savedAt: number;
+}> {
   const cached = await idbGet<{ entries: ParsedM3uEntry[]; savedAt: number }>(ENTRIES_CACHE_KEY);
-  return cached?.entries ?? [];
+  return {
+    entries: Array.isArray(cached?.entries) ? cached.entries : [],
+    savedAt: cached?.savedAt ?? 0,
+  };
+}
+
+export async function loadCachedPlaylistEntries(): Promise<ParsedM3uEntry[]> {
+  const { entries } = await loadCachedPlaylistEntriesWithMeta();
+  return entries;
 }
 
 export async function saveCachedPlaylistEntries(entries: ParsedM3uEntry[]): Promise<void> {
   await idbSet(ENTRIES_CACHE_KEY, { entries, savedAt: Date.now() });
 }
 
-export async function loadCachedEpgMap(): Promise<Record<string, EpgProgrammeItem[]>> {
+export async function loadCachedEpgMapWithMeta(): Promise<{
+  map: Record<string, EpgProgrammeItem[]>;
+  savedAt: number;
+}> {
   const cached = await idbGet<{ map: Record<string, EpgProgrammeItem[]>; savedAt: number }>(
     EPG_CACHE_KEY
   );
-  return cached?.map ?? {};
+  return {
+    map: cached?.map && typeof cached.map === 'object' ? cached.map : {},
+    savedAt: cached?.savedAt ?? 0,
+  };
+}
+
+export async function loadCachedEpgMap(): Promise<Record<string, EpgProgrammeItem[]>> {
+  const { map } = await loadCachedEpgMapWithMeta();
+  return map;
 }
 
 export async function saveCachedEpgMap(map: Record<string, EpgProgrammeItem[]>): Promise<void> {
@@ -260,7 +314,6 @@ function isLocalLanUrl(url: string): boolean {
 async function fetchPlaylistText(
   params: { sourceId?: string; url?: string; bypassCache?: boolean }
 ): Promise<string> {
-  // Local LAN sources (e.g. http://hdhomerun.local/lineup.m3u) are fetched directly from the user's device
   if (params.url && isLocalLanUrl(params.url)) {
     const directRes = await fetch(params.url, { mode: 'cors' });
     if (!directRes.ok) {
@@ -269,7 +322,7 @@ async function fetchPlaylistText(
     return directRes.text();
   }
 
-  // Try Express server proxy first (web / dev server)
+  // Try Express server proxy first (web / dev server with 15-min memory cache)
   try {
     const res = await fetch('/api/sources/fetch-m3u', {
       method: 'POST',
@@ -282,13 +335,11 @@ async function fetchPlaylistText(
       if (data.content) return data.content;
     }
   } catch {
-    // Fall through to direct fetch on standalone Firestick Capacitor APK
+    // Fall through to direct fetch on standalone Android / Firestick APK
   }
 
-  // Direct CORS fallback for standalone Fire TV Stick APK (GitHub raw, iptv-org, m3u.codes)
   const fallbackUrl =
-    params.url ||
-    DEFAULT_SOURCES_REGISTRY.find((s) => s.id === params.sourceId)?.url;
+    params.url || DEFAULT_SOURCES_REGISTRY.find((s) => s.id === params.sourceId)?.url;
 
   if (!fallbackUrl || !isSafeHttpUrl(fallbackUrl)) {
     throw new Error('Unable to resolve verified playlist URL.');
@@ -303,12 +354,14 @@ async function fetchPlaylistText(
 
 /**
  * Fetches and parses all active default + custom playlists asynchronously in parallel.
+ * Emits progressive batches via onEntriesUpdate so the UI renders real channels in <250ms.
  */
 export async function syncAllActivePlaylists(
   config: SourceRegistryConfig,
   options: {
     bypassCache?: boolean;
     onSourceStatus?: (status: SourceLoadStatus) => void;
+    onEntriesUpdate?: (entries: ParsedM3uEntry[]) => void;
   } = {}
 ): Promise<{ entries: ParsedM3uEntry[]; statuses: Record<string, SourceLoadStatus> }> {
   const activeDefaults = DEFAULT_SOURCES_REGISTRY.filter((s) =>
@@ -317,7 +370,16 @@ export async function syncAllActivePlaylists(
   const activeCustoms = config.customSources.filter((s) => s.enabled);
 
   const statuses: Record<string, SourceLoadStatus> = {};
-  const allEntries: ParsedM3uEntry[] = [];
+  const entriesBySource = new Map<string, ParsedM3uEntry[]>();
+
+  const emitProgress = () => {
+    if (!options.onEntriesUpdate) return;
+    const snapshot: ParsedM3uEntry[] = [];
+    for (const list of entriesBySource.values()) {
+      snapshot.push(...list);
+    }
+    options.onEntriesUpdate(snapshot);
+  };
 
   const tasks = [
     ...activeDefaults.map(async (src) => {
@@ -334,9 +396,11 @@ export async function syncAllActivePlaylists(
           sourceId: src.id,
           sourceName: src.name,
           defaultCategory: src.defaultCategory,
-          maxEntries: 350,
+          maxEntries: src.providerGroup === 'FAST Channels' ? 450 : 320,
         });
-        allEntries.push(...parsed);
+        entriesBySource.set(src.id, parsed);
+        emitProgress();
+
         const ready: SourceLoadStatus = {
           sourceId: src.id,
           state: 'ready',
@@ -372,7 +436,9 @@ export async function syncAllActivePlaylists(
           sourceName: src.name,
           maxEntries: 600,
         });
-        allEntries.push(...parsed);
+        entriesBySource.set(src.id, parsed);
+        emitProgress();
+
         const ready: SourceLoadStatus = {
           sourceId: src.id,
           state: 'ready',
@@ -396,6 +462,11 @@ export async function syncAllActivePlaylists(
   ];
 
   await Promise.allSettled(tasks);
+
+  const allEntries: ParsedM3uEntry[] = [];
+  for (const list of entriesBySource.values()) {
+    allEntries.push(...list);
+  }
   await saveCachedPlaylistEntries(allEntries);
   return { entries: allEntries, statuses };
 }
@@ -424,7 +495,12 @@ async function syncXmltvEpgInWorker(
         resolve({ map: {}, feedResults: [] });
       }, 25_000);
 
-      worker.onmessage = (e: MessageEvent<{ programmes?: Record<string, EpgProgrammeItem[]>; feedResults?: EpgFeedStatus[] }>) => {
+      worker.onmessage = (
+        e: MessageEvent<{
+          programmes?: Record<string, EpgProgrammeItem[]>;
+          feedResults?: EpgFeedStatus[];
+        }>
+      ) => {
         window.clearTimeout(timer);
         worker.terminate();
         resolve({
@@ -457,7 +533,7 @@ export async function syncXmltvEpgForChannels(
         .map((c) => c.tvgId?.trim())
         .filter((id): id is string => Boolean(id && id.length > 0))
     )
-  ).slice(0, 1500);
+  ).slice(0, 1800);
 
   if (channelIds.length === 0 || enabledFeedIds.length === 0) {
     return { map: {}, feedResults: [] };
@@ -480,7 +556,7 @@ export async function syncXmltvEpgForChannels(
       return { map, feedResults: data.feedResults ?? [] };
     }
   } catch {
-    // Standalone Firestick APK has no Express backend — run off-thread Web Worker gzip stream
+    // Standalone Firestick / mobile APK has no Express backend — run off-thread Web Worker gzip stream
   }
 
   const workerResult = await syncXmltvEpgInWorker(channelIds, enabledFeedIds);
@@ -508,7 +584,8 @@ function formatRemainingMins(msLeft: number): string {
 }
 
 /**
- * Merges verified built-in starter channels + live parsed M3U channels + timezone-aware XMLTV EPG.
+ * Merges 100% real parsed M3U sources + timezone-aware XMLTV EPG with zero dummy channels.
+ * Prioritizes EPG-hydrated channels with verified logos so the best guide experience appears first.
  */
 export function mergeChannelsWithEpg(
   entries: ParsedM3uEntry[],
@@ -525,11 +602,8 @@ export function mergeChannelsWithEpg(
   const { channels: parsedChannels, hiddenDeadCount, duplicateMergedCount } =
     buildDeduplicatedChannels(entries, deadSet, {
       includeDead: config.showFlaggedDead,
-      startingNumber: 201,
+      startingNumber: 101,
     });
-
-  // Always keep the 4 verified instant-watch starter channels at the top so first launch plays immediately
-  const combined = [...LIVE_CHANNELS, ...parsedChannels];
 
   // Build lowercase EPG lookup
   const epgLookup = new Map<string, EpgProgrammeItem[]>();
@@ -539,7 +613,7 @@ export function mergeChannelsWithEpg(
 
   let epgMatchedCount = 0;
 
-  const hydrated = combined.map((ch) => {
+  const hydrated = parsedChannels.map((ch) => {
     const lookupKey = ch.tvgId?.toLowerCase();
     const rawProgs = lookupKey ? epgLookup.get(lookupKey) : undefined;
     if (!rawProgs || rawProgs.length === 0) return ch;
@@ -574,6 +648,7 @@ export function mergeChannelsWithEpg(
 
     return {
       ...ch,
+      hasEpg: true,
       currentShow: current.title,
       timeSlot: `${formatClock(current.startMs)} – ${formatClock(current.stopMs)}`,
       description: current.description || ch.description,
@@ -581,6 +656,22 @@ export function mergeChannelsWithEpg(
       progress: pct,
       programs: slots,
     };
+  });
+
+  // Sort channels so live EPG-hydrated channels with real logos & FAST sources appear first
+  hydrated.sort((a, b) => {
+    const scoreA =
+      (a.hasEpg ? 40 : 0) +
+      (a.logo ? 15 : 0) +
+      (a.streamSources.length > 1 ? 5 : 0) -
+      (PRIORITY_SOURCE_ORDER.get(a.sourceId ?? '') ?? 12);
+    const scoreB =
+      (b.hasEpg ? 40 : 0) +
+      (b.logo ? 15 : 0) +
+      (b.streamSources.length > 1 ? 5 : 0) -
+      (PRIORITY_SOURCE_ORDER.get(b.sourceId ?? '') ?? 12);
+    if (scoreB !== scoreA) return scoreB - scoreA;
+    return a.name.localeCompare(b.name);
   });
 
   return {

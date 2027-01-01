@@ -1,4 +1,5 @@
 import express from 'express';
+import crypto from 'node:crypto';
 import path from 'node:path';
 import {
   DEFAULT_EPG_FEEDS,
@@ -21,10 +22,21 @@ import {
 const PORT = Number(process.env.PORT) || 3000;
 const IS_PROD = process.env.NODE_ENV === 'production';
 const MAX_M3U_BYTES = 15 * 1024 * 1024;
+const MAX_PROXY_MANIFEST_BYTES = 2 * 1024 * 1024;
+const MAX_PROXY_SEGMENT_BYTES = 16 * 1024 * 1024;
 
-// Simple in-memory cache for upstream M3U text (5-minute TTL) so Firestick refreshes are fast
+// Server-side in-memory caches for blazing-fast M3U & XMLTV EPG loading
 const m3uCache = new Map<string, { text: string; fetchedAt: number }>();
-const M3U_CACHE_TTL_MS = 5 * 60 * 1000;
+const M3U_CACHE_TTL_MS = 15 * 60 * 1000; // 15 minutes
+
+interface CachedEpgPayload {
+  programmes: Record<string, ParsedXmltvProgramme[]>;
+  feedResults: EpgFeedFetchResult[];
+  updatedAt: number;
+}
+const epgCache = new Map<string, CachedEpgPayload>();
+const EPG_CACHE_TTL_MS = 30 * 60 * 1000; // 30 minutes
+const MAX_EPG_CACHE_ENTRIES = 24;
 
 async function readResponseTextBounded(res: Response, maxBytes: number): Promise<string> {
   if (!res.body) return '';
@@ -49,6 +61,58 @@ async function readResponseTextBounded(res: Response, maxBytes: number): Promise
   return output;
 }
 
+async function readResponseBufferBounded(res: Response, maxBytes: number): Promise<Buffer> {
+  if (!res.body) return Buffer.alloc(0);
+  const reader = res.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    if (value) {
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => {});
+        throw new Error('Proxied stream segment exceeded maximum allowed size.');
+      }
+      chunks.push(value);
+    }
+  }
+  return Buffer.concat(chunks);
+}
+
+/**
+ * Rewrites an HLS manifest (.m3u8) so nested variant playlists, encryption keys,
+ * and media segments route cleanly through /api/stream/proxy with CORS headers.
+ */
+function rewriteHlsManifestForProxy(manifestText: string, baseUrl: string): string {
+  const wrapProxy = (rawRef: string): string => {
+    try {
+      const resolved = new URL(rawRef.trim(), baseUrl).toString();
+      if (!resolved.startsWith('http://') && !resolved.startsWith('https://')) {
+        return rawRef;
+      }
+      return `/api/stream/proxy?url=${encodeURIComponent(resolved)}`;
+    } catch {
+      return rawRef;
+    }
+  };
+
+  return manifestText
+    .split(/\r?\n/)
+    .map((line) => {
+      const trimmed = line.trim();
+      if (!trimmed) return line;
+      if (trimmed.startsWith('#')) {
+        // Rewrite URI="..." inside #EXT-X-KEY, #EXT-X-MEDIA, #EXT-X-MAP, #EXT-X-I-FRAME-STREAM-INF
+        return line.replace(/URI="([^"]+)"/gi, (_m, uri: string) => `URI="${wrapProxy(uri)}"`);
+      }
+      return wrapProxy(trimmed);
+    })
+    .join('\n');
+}
+
 async function startServer() {
   const app = express();
   app.disable('x-powered-by');
@@ -65,6 +129,72 @@ async function startServer() {
 
   app.get('/api/health', (_req, res) => {
     res.json({ ok: true, service: 'breezy-tv' });
+  });
+
+  /**
+   * SSRF-protected HLS stream & segment CORS proxy for web browsers.
+   * Allows browser HLS.js to play verified FAST / FTA feeds (Pluto, Samsung, iptv-org)
+   * whose upstream CDNs omit Access-Control-Allow-Origin headers.
+   */
+  app.get('/api/stream/proxy', async (req, res) => {
+    const rawUrl = typeof req.query.url === 'string' ? req.query.url.trim() : '';
+    if (!rawUrl || rawUrl.length > 2048) {
+      res.status(400).json({ error: 'Missing or invalid stream url parameter.' });
+      return;
+    }
+
+    const abortController = new AbortController();
+    req.on('close', () => {
+      if (!res.writableEnded) abortController.abort();
+    });
+
+    try {
+      const upstream = await safeFetchExternal(rawUrl, {
+        timeoutMs: 12000,
+        maxRedirects: 5,
+        requireBuiltinAllowlist: false,
+        signal: abortController.signal,
+      });
+
+      if (!upstream.ok) {
+        res.status(upstream.status === 404 ? 404 : 502).json({
+          error: `Upstream stream returned HTTP ${upstream.status}.`,
+        });
+        return;
+      }
+
+      const finalUrl = upstream.url || rawUrl;
+      const ct = (upstream.headers.get('content-type') || '').toLowerCase();
+      const isPlaylist =
+        ct.includes('mpegurl') ||
+        ct.includes('m3u') ||
+        finalUrl.toLowerCase().includes('.m3u8');
+
+      res.setHeader('Access-Control-Allow-Origin', '*');
+      res.setHeader('Cache-Control', isPlaylist ? 'no-store' : 'public, max-age=30');
+
+      if (isPlaylist) {
+        const text = await readResponseTextBounded(upstream, MAX_PROXY_MANIFEST_BYTES);
+        if (text.trimStart().startsWith('#EXTM3U')) {
+          const rewritten = rewriteHlsManifestForProxy(text, finalUrl);
+          res.setHeader('Content-Type', 'application/vnd.apple.mpegurl; charset=utf-8');
+          res.send(rewritten);
+          return;
+        }
+        res.setHeader('Content-Type', ct || 'text/plain; charset=utf-8');
+        res.send(text);
+        return;
+      }
+
+      const buf = await readResponseBufferBounded(upstream, MAX_PROXY_SEGMENT_BYTES);
+      res.setHeader('Content-Type', ct || 'video/mp2t');
+      res.send(buf);
+    } catch (err) {
+      if (abortController.signal.aborted || res.writableEnded) return;
+      res.status(502).json({
+        error: err instanceof Error ? err.message : 'Unable to proxy live stream.',
+      });
+    }
   });
 
   /**
@@ -133,22 +263,27 @@ async function startServer() {
 
   /**
    * Stream-decompress compressed (.xml.gz) XMLTV EPG feeds off the client thread,
-   * returning ONLY programmes matching the user's active playlist channel IDs.
+   * cached for 30 minutes in memory and returning ONLY programmes matching active playlist channel IDs.
    */
   app.post('/api/epg/fetch', async (req, res) => {
     try {
-      const { feedIds, channelIds } = (req.body ?? {}) as {
+      const { feedIds, channelIds, bypassCache } = (req.body ?? {}) as {
         feedIds?: string[];
         channelIds?: string[];
+        bypassCache?: boolean;
       };
 
-      const activeChannelIds = new Set<string>(
-        Array.isArray(channelIds)
-          ? channelIds
-              .filter((id): id is string => typeof id === 'string' && id.trim().length > 0)
-              .slice(0, 2500)
-          : []
-      );
+      const cleanedIds = Array.isArray(channelIds)
+        ? Array.from(
+            new Set(
+              channelIds
+                .filter((id): id is string => typeof id === 'string' && id.trim().length > 0)
+                .map((id) => id.trim())
+            )
+          ).slice(0, 2500)
+        : [];
+
+      const activeChannelIds = new Set<string>(cleanedIds);
 
       if (activeChannelIds.size === 0) {
         res.json({ programmes: {}, feedResults: [] });
@@ -159,6 +294,21 @@ async function startServer() {
         Array.isArray(feedIds) && feedIds.length > 0
           ? DEFAULT_EPG_FEEDS.filter((f) => feedIds.includes(f.id))
           : DEFAULT_EPG_FEEDS.filter((f) => f.enabledByDefault);
+
+      const cacheKey = crypto
+        .createHash('sha1')
+        .update(
+          `${selectedFeeds.map((f) => f.id).sort().join(',')}::${cleanedIds.slice().sort().join(',')}`
+        )
+        .digest('hex');
+
+      if (!bypassCache) {
+        const cached = epgCache.get(cacheKey);
+        if (cached && Date.now() - cached.updatedAt < EPG_CACHE_TTL_MS) {
+          res.json({ ...cached, cached: true });
+          return;
+        }
+      }
 
       const merged: Record<string, ParsedXmltvProgramme[]> = {};
       const feedResults: EpgFeedFetchResult[] = [];
@@ -218,7 +368,18 @@ async function startServer() {
         })
       );
 
-      res.json({ programmes: merged, feedResults, updatedAt: Date.now() });
+      const payload: CachedEpgPayload = {
+        programmes: merged,
+        feedResults,
+        updatedAt: Date.now(),
+      };
+      if (epgCache.size >= MAX_EPG_CACHE_ENTRIES) {
+        const oldestKey = epgCache.keys().next().value;
+        if (oldestKey) epgCache.delete(oldestKey);
+      }
+      epgCache.set(cacheKey, payload);
+
+      res.json({ ...payload, cached: false });
     } catch (err) {
       res.status(500).json({
         error: err instanceof Error ? err.message : 'Failed to process EPG feeds.',
@@ -294,7 +455,6 @@ async function startServer() {
         abortController.signal
       );
     } catch (err) {
-      // Rollback event already emitted by installGitHubUpdate; ensure client gets a terminal line
       if (!abortController.signal.aborted) {
         sendEvent({
           type: 'error',

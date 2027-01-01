@@ -1,14 +1,8 @@
 import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  DEFAULT_FAVORITE_IDS,
   DEFAULT_SETTINGS,
-  MEDIA_CATALOG,
-  getMediaById,
-  getNextEpisode,
   type CellularQualityCap,
-  type Episode,
   type LiveChannel,
-  type MediaTitle,
   type NavRoute,
   type SettingsState,
 } from './data/catalog';
@@ -16,16 +10,19 @@ import type { CustomPlaylistSource } from './data/defaultSources';
 import { useAdaptiveLayout } from './hooks/useAdaptiveLayout';
 import { detectMeteredConnection } from './services/adaptiveDisplayEngine';
 import {
-  cacheHomeFeedSnapshot,
   clearAppCaches,
-  getProgressKey,
+  loadRecentChannels,
   loadWatchProgress,
+  recordRecentChannel,
   updateWatchProgress,
+  type RecentChannelEntry,
   type WatchProgressMap,
 } from './services/playbackStore';
 import {
-  loadCachedEpgMap,
-  loadCachedPlaylistEntries,
+  EPG_CACHE_FRESH_MS,
+  PLAYLIST_CACHE_FRESH_MS,
+  loadCachedEpgMapWithMeta,
+  loadCachedPlaylistEntriesWithMeta,
   loadRegistryConfig,
   mergeChannelsWithEpg,
   saveRegistryConfig,
@@ -53,10 +50,10 @@ import {
   parseVoiceCommand,
   type FireRemoteAction,
 } from './services/fireTvRemote';
-import type { NextEpisodeTarget, PlayerSession } from './components/PlayerOverlay';
+import type { PlayerSession } from './components/PlayerOverlay';
 import type { BooleanSettingKey, SettingsTab } from './components/SettingsView';
 
-// Lazy-load secondary screens and HLS video player for fast <2s Fire TV cold start
+// Lazy-load secondary screens and HLS video player for fast cold start
 const TitleDetailView = lazy(() =>
   import('./components/TitleDetailView').then((m) => ({ default: m.TitleDetailView }))
 );
@@ -82,7 +79,7 @@ const PlayerOverlay = lazy(() =>
   import('./components/PlayerOverlay').then((m) => ({ default: m.PlayerOverlay }))
 );
 
-const FAVORITES_KEY = 'breezy_tv_favorites_v1';
+const FAVORITES_KEY = 'breezy_tv_favorites_v2';
 const SETTINGS_KEY = 'breezy_tv_settings_v1';
 const DPAD_HOLD_THROTTLE_MS = 85;
 
@@ -99,11 +96,11 @@ const ROUTE_BACK_LABELS: Record<Exclude<NavRoute, 'detail'>, string> = {
 function loadStoredFavorites(): string[] {
   try {
     const raw = window.localStorage.getItem(FAVORITES_KEY);
-    if (!raw) return DEFAULT_FAVORITE_IDS;
+    if (!raw) return [];
     const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? parsed : DEFAULT_FAVORITE_IDS;
+    return Array.isArray(parsed) ? parsed.filter((id): id is string => typeof id === 'string') : [];
   } catch {
-    return DEFAULT_FAVORITE_IDS;
+    return [];
   }
 }
 
@@ -189,13 +186,13 @@ export default function App() {
   const [route, setRoute] = useState<NavRoute>('home');
   const [previousRoute, setPreviousRoute] = useState<Exclude<NavRoute, 'detail'>>('home');
   const [settingsTab, setSettingsTab] = useState<SettingsTab>('general');
-  const [selectedTitleId, setSelectedTitleId] = useState<string>('solaris-drift');
-  const [homeBackdrop, setHomeBackdrop] = useState<string>('/assets/stitch/img_01.jpg');
-  const [activeLiveChannelId, setActiveLiveChannelId] = useState<string>('breezy-news');
+  const [selectedChannelId, setSelectedChannelId] = useState<string>('');
+  const [activeLiveChannelId, setActiveLiveChannelId] = useState<string>('');
   const [railPinned, setRailPinned] = useState<boolean>(false);
   const [favoriteIds, setFavoriteIds] = useState<string[]>(loadStoredFavorites);
+  const [recentChannels, setRecentChannels] = useState<RecentChannelEntry[]>(loadRecentChannels);
   const [settings, setSettings] = useState<SettingsState>(loadStoredSettings);
-  const [watchProgress, setWatchProgress] = useState<WatchProgressMap>(loadWatchProgress);
+  const [, setWatchProgress] = useState<WatchProgressMap>(loadWatchProgress);
   const [playerSession, setPlayerSession] = useState<PlayerSession | null>(null);
   const [pendingCellularSession, setPendingCellularSession] = useState<PlayerSession | null>(null);
   const [toast, setToast] = useState<string | null>(null);
@@ -203,7 +200,7 @@ export default function App() {
   const [voiceModalOpen, setVoiceModalOpen] = useState<boolean>(false);
   const [searchQuery, setSearchQuery] = useState<string>('');
 
-  // Zero-setup DefaultSourcesRegistry & XMLTV EPG state
+  // Verified live sources & XMLTV EPG state
   const [sourceConfig, setSourceConfig] = useState<SourceRegistryConfig>(loadRegistryConfig);
   const [parsedEntries, setParsedEntries] = useState<ParsedM3uEntry[]>([]);
   const [epgMap, setEpgMap] = useState<Record<string, EpgProgrammeItem[]>>({});
@@ -224,7 +221,7 @@ export default function App() {
     }, 2600);
   }, []);
 
-  // Merge built-in starter channels + parsed M3U sources + compressed XMLTV EPG
+  // Merge 100% real verified M3U sources + compressed XMLTV EPG
   const {
     channels: liveChannels,
     hiddenDeadCount,
@@ -235,67 +232,95 @@ export default function App() {
     [epgMap, parsedEntries, sourceConfig]
   );
 
-  const runSourcesAndEpgSync = useCallback(
-    async (cfg: SourceRegistryConfig, bypassCache = false) => {
-      setIsSyncingPlaylists(true);
-      try {
-        const { entries, statuses } = await syncAllActivePlaylists(cfg, {
-          bypassCache,
-          onSourceStatus: (status) => {
-            setSourceStatuses((prev) => ({ ...prev, [status.sourceId]: status }));
-          },
-        });
-        setParsedEntries(entries);
-        setSourceStatuses(statuses);
+  const recentChannelIds = useMemo(
+    () => recentChannels.map((item) => item.channelId),
+    [recentChannels]
+  );
 
-        // Build deduplicated channel list to pass ONLY active tvg-ids to the streaming EPG parser
-        const { channels: nextChannels } = mergeChannelsWithEpg(entries, {}, cfg);
-        setIsSyncingEpg(true);
+  const runSourcesAndEpgSync = useCallback(
+    async (
+      cfg: SourceRegistryConfig,
+      options: { bypassCache?: boolean; skipPlaylists?: boolean; existingEntries?: ParsedM3uEntry[] } = {}
+    ) => {
+      let entries = options.existingEntries ?? [];
+
+      if (!options.skipPlaylists) {
+        setIsSyncingPlaylists(true);
         try {
-          const { map, feedResults } = await syncXmltvEpgForChannels(
-            nextChannels,
-            cfg.enabledEpgFeedIds
-          );
-          setEpgMap(map);
-          setEpgFeedStatuses(feedResults);
-        } catch {
-          // Keep any cached EPG silently if remote EPG host times out
+          const result = await syncAllActivePlaylists(cfg, {
+            bypassCache: options.bypassCache,
+            onSourceStatus: (status) => {
+              setSourceStatuses((prev) => ({ ...prev, [status.sourceId]: status }));
+            },
+            onEntriesUpdate: (partial) => {
+              setParsedEntries(partial);
+            },
+          });
+          entries = result.entries;
+          setParsedEntries(entries);
+          setSourceStatuses(result.statuses);
         } finally {
-          setIsSyncingEpg(false);
+          setIsSyncingPlaylists(false);
         }
+      }
+
+      const { channels: nextChannels } = mergeChannelsWithEpg(entries, {}, cfg);
+      if (nextChannels.length === 0) return;
+
+      setIsSyncingEpg(true);
+      try {
+        const { map, feedResults } = await syncXmltvEpgForChannels(
+          nextChannels,
+          cfg.enabledEpgFeedIds
+        );
+        if (Object.keys(map).length > 0) {
+          setEpgMap(map);
+        }
+        setEpgFeedStatuses(feedResults);
+      } catch {
+        // Keep cached EPG if remote feed times out
       } finally {
-        setIsSyncingPlaylists(false);
+        setIsSyncingEpg(false);
       }
     },
     []
   );
 
-  // Zero-setup first launch: hydrate instantly from local IndexedDB cache, then sync verified playlists & EPG
-  // (NOTE: GitHub updater is NEVER called automatically here — strict manual-only in Settings -> Updates)
+  // Instant-resume boot: hydrate from IndexedDB cache first; skip redundant fetches if fresh
+  // (NOTE: GitHub updater is NEVER called automatically — strict manual-only in Settings -> System & Updates)
   useEffect(() => {
     let cancelled = false;
     (async () => {
-      const [cachedEntries, cachedEpg] = await Promise.all([
-        loadCachedPlaylistEntries(),
-        loadCachedEpgMap(),
+      const [cachedPlaylistMeta, cachedEpgMeta] = await Promise.all([
+        loadCachedPlaylistEntriesWithMeta(),
+        loadCachedEpgMapWithMeta(),
       ]);
       if (cancelled) return;
-      if (cachedEntries.length > 0) setParsedEntries(cachedEntries);
-      if (Object.keys(cachedEpg).length > 0) setEpgMap(cachedEpg);
-      await runSourcesAndEpgSync(loadRegistryConfig(), false);
+
+      const now = Date.now();
+      const hasCachedPlaylists = cachedPlaylistMeta.entries.length > 0;
+      const hasCachedEpg = Object.keys(cachedEpgMeta.map).length > 0;
+      const playlistsFresh =
+        hasCachedPlaylists && now - cachedPlaylistMeta.savedAt < PLAYLIST_CACHE_FRESH_MS;
+      const epgFresh = hasCachedEpg && now - cachedEpgMeta.savedAt < EPG_CACHE_FRESH_MS;
+
+      if (hasCachedPlaylists) setParsedEntries(cachedPlaylistMeta.entries);
+      if (hasCachedEpg) setEpgMap(cachedEpgMeta.map);
+
+      if (playlistsFresh && epgFresh) {
+        return;
+      }
+
+      await runSourcesAndEpgSync(loadRegistryConfig(), {
+        bypassCache: false,
+        skipPlaylists: playlistsFresh,
+        existingEntries: cachedPlaylistMeta.entries,
+      });
     })();
     return () => {
       cancelled = true;
     };
   }, [runSourcesAndEpgSync]);
-
-  // Cache home feed snapshot locally for instant cold start
-  useEffect(() => {
-    cacheHomeFeedSnapshot({
-      ids: MEDIA_CATALOG.map((m) => m.id),
-      cachedAt: Date.now(),
-    });
-  }, []);
 
   useEffect(() => {
     saveRegistryConfig(sourceConfig);
@@ -341,7 +366,7 @@ export default function App() {
       if (route !== 'detail') {
         setPreviousRoute(route);
       }
-      setSelectedTitleId(id);
+      setSelectedChannelId(id);
       setRoute('detail');
       window.scrollTo({ top: 0, behavior: 'smooth' });
     },
@@ -393,24 +418,6 @@ export default function App() {
     [showToast]
   );
 
-  const buildNextEpisodeTarget = useCallback(
-    (item: MediaTitle, episodeId?: string): NextEpisodeTarget | undefined => {
-      const nextEp = getNextEpisode(item, episodeId);
-      if (!nextEp) return undefined;
-      return {
-        mediaId: item.id,
-        episodeId: nextEp.id,
-        label: `S${nextEp.season} E${nextEp.number}`,
-        title: nextEp.title,
-        image: nextEp.image,
-        duration: nextEp.duration,
-        durationSec: nextEp.durationSec,
-        sources: nextEp.streamSources,
-      };
-    },
-    []
-  );
-
   const startSessionWithCellularGuard = useCallback(
     (nextSession: PlayerSession) => {
       if (settings.warnOnMobileData && !layout.isTvMode && detectMeteredConnection()) {
@@ -422,58 +429,17 @@ export default function App() {
     [layout.isTvMode, settings.warnOnMobileData]
   );
 
-  const handlePlayMedia = useCallback(
-    (item: MediaTitle, episode?: Episode) => {
-      restoreFocusRef.current = document.activeElement as HTMLElement | null;
-      const resolvedEpisode =
-        episode ??
-        item.episodes?.find((ep) => watchProgress[getProgressKey(item.id, ep.id)]) ??
-        item.episodes?.[0];
-
-      const progressKey = getProgressKey(item.id, resolvedEpisode?.id);
-      const saved = watchProgress[progressKey] ?? watchProgress[item.id];
-
-      startSessionWithCellularGuard({
-        mediaId: item.id,
-        episodeId: resolvedEpisode?.id,
-        title: resolvedEpisode
-          ? `${item.title} · S${resolvedEpisode.season} E${resolvedEpisode.number}`
-          : item.title,
-        subtitle: resolvedEpisode
-          ? `${resolvedEpisode.title} — ${resolvedEpisode.duration}`
-          : `${item.year} · ${item.subGenreLabel} · ${item.duration}`,
-        image: resolvedEpisode ? resolvedEpisode.image : item.backdrop,
-        quality: item.quality,
-        sources: resolvedEpisode ? resolvedEpisode.streamSources : item.streamSources,
-        resumeTimeSec: saved?.positionSec ?? 0,
-        fallbackDurationSec: resolvedEpisode?.durationSec ?? item.durationSec,
-        nextEpisode: buildNextEpisodeTarget(item, resolvedEpisode?.id),
-      });
-    },
-    [buildNextEpisodeTarget, startSessionWithCellularGuard, watchProgress]
-  );
-
-  const handlePlayNextEpisode = useCallback(
-    (next: NextEpisodeTarget) => {
-      const media = getMediaById(next.mediaId);
-      if (!media) return;
-      const ep = media.episodes?.find((e) => e.id === next.episodeId);
-      if (ep) {
-        handlePlayMedia(media, ep);
-      }
-    },
-    [handlePlayMedia]
-  );
-
   const handleWatchLive = useCallback(
     (channel: LiveChannel) => {
       restoreFocusRef.current = document.activeElement as HTMLElement | null;
+      setActiveLiveChannelId(channel.id);
+      setRecentChannels((prev) => recordRecentChannel(prev, channel.id));
       startSessionWithCellularGuard({
         mediaId: channel.id,
         title: `${channel.name} · CH ${channel.number}`,
         subtitle: `${channel.currentShow} (${channel.timeSlot})`,
         image: channel.previewImage,
-        quality: channel.category === 'Nature & 4K' ? '4K HDR' : '1080p 60fps',
+        quality: 'Auto HD',
         sources: channel.streamSources,
         isLive: true,
       });
@@ -481,8 +447,8 @@ export default function App() {
     [startSessionWithCellularGuard]
   );
 
-  const handleTuneChannel = useCallback((channel: LiveChannel) => {
-    setActiveLiveChannelId(channel.id);
+  const handleOpenLiveGuide = useCallback((channel?: LiveChannel) => {
+    if (channel) setActiveLiveChannelId(channel.id);
     setPreviousRoute('live');
     setRoute('live');
     window.scrollTo({ top: 0, behavior: 'smooth' });
@@ -512,7 +478,7 @@ export default function App() {
             ? prev.enabledDefaultSourceIds.filter((id) => id !== sourceId)
             : [...prev.enabledDefaultSourceIds, sourceId],
         };
-        void runSourcesAndEpgSync(next, false);
+        void runSourcesAndEpgSync(next, { bypassCache: false });
         return next;
       });
     },
@@ -529,11 +495,15 @@ export default function App() {
             ? prev.enabledEpgFeedIds.filter((id) => id !== feedId)
             : [...prev.enabledEpgFeedIds, feedId],
         };
-        void runSourcesAndEpgSync(next, false);
+        void runSourcesAndEpgSync(next, {
+          bypassCache: false,
+          skipPlaylists: parsedEntries.length > 0,
+          existingEntries: parsedEntries,
+        });
         return next;
       });
     },
-    [runSourcesAndEpgSync]
+    [parsedEntries, runSourcesAndEpgSync]
   );
 
   const handleAddCustomSource = useCallback(
@@ -543,7 +513,7 @@ export default function App() {
           ...prev,
           customSources: [source, ...prev.customSources],
         };
-        void runSourcesAndEpgSync(next, true);
+        void runSourcesAndEpgSync(next, { bypassCache: true });
         return next;
       });
       showToast(`Added ${source.name}`);
@@ -558,7 +528,7 @@ export default function App() {
           ...prev,
           customSources: prev.customSources.map((s) => (s.id === updated.id ? updated : s)),
         };
-        void runSourcesAndEpgSync(next, true);
+        void runSourcesAndEpgSync(next, { bypassCache: true });
         return next;
       });
       showToast(`Updated ${updated.name}`);
@@ -575,7 +545,7 @@ export default function App() {
             s.id === sourceId ? { ...s, enabled: !s.enabled } : s
           ),
         };
-        void runSourcesAndEpgSync(next, false);
+        void runSourcesAndEpgSync(next, { bypassCache: false });
         return next;
       });
     },
@@ -589,7 +559,7 @@ export default function App() {
           ...prev,
           customSources: prev.customSources.filter((s) => s.id !== sourceId),
         };
-        void runSourcesAndEpgSync(next, false);
+        void runSourcesAndEpgSync(next, { bypassCache: false });
         return next;
       });
       showToast('Removed custom source');
@@ -608,7 +578,7 @@ export default function App() {
 
   const handleRefreshAllSources = useCallback(() => {
     showToast('Refreshing live playlists & XMLTV guide...');
-    void runSourcesAndEpgSync(sourceConfig, true);
+    void runSourcesAndEpgSync(sourceConfig, { bypassCache: true });
   }, [runSourcesAndEpgSync, showToast, sourceConfig]);
 
   const handleClosePlayer = useCallback(() => {
@@ -632,7 +602,8 @@ export default function App() {
 
   const handleClearCache = useCallback(() => {
     clearAppCaches();
-    showToast('Local media cache cleared');
+    setRecentChannels([]);
+    showToast('Local playlist & guide cache cleared');
   }, [showToast]);
 
   const handleChannelStep = useCallback(
@@ -641,9 +612,7 @@ export default function App() {
       const currentId = playerSession?.isLive ? playerSession.mediaId : activeLiveChannelId;
       const idx = liveChannels.findIndex((c) => c.id === currentId);
       const nextIdx =
-        idx === -1
-          ? 0
-          : (idx + delta + liveChannels.length) % liveChannels.length;
+        idx === -1 ? 0 : (idx + delta + liveChannels.length) % liveChannels.length;
       const nextCh = liveChannels[nextIdx];
       setActiveLiveChannelId(nextCh.id);
       if (playerSession?.isLive) {
@@ -673,7 +642,7 @@ export default function App() {
           );
           showToast(`Voice: ${transcript}`);
         } else {
-          showToast(`Voice: "${transcript}" (start a video first)`);
+          showToast(`Voice: "${transcript}" (start a channel first)`);
         }
         return;
       }
@@ -692,30 +661,19 @@ export default function App() {
 
       if (intent.type === 'play_query') {
         const needle = intent.query.toLowerCase();
-        const matchedMedia = MEDIA_CATALOG.find(
-          (m) =>
-            m.title.toLowerCase().includes(needle) ||
-            m.genre.toLowerCase().includes(needle) ||
-            m.subGenreLabel.toLowerCase().includes(needle)
-        );
-        if (matchedMedia) {
-          handlePlayMedia(matchedMedia);
-          showToast(`Playing ${matchedMedia.title}`);
-          return;
-        }
         const matchedChannel = liveChannels.find(
           (ch) =>
             ch.name.toLowerCase().includes(needle) ||
+            ch.currentShow.toLowerCase().includes(needle) ||
             ch.category.toLowerCase().includes(needle) ||
-            ch.currentShow.toLowerCase().includes(needle)
+            (ch.sourceName?.toLowerCase().includes(needle) ?? false) ||
+            (ch.groupTitle?.toLowerCase().includes(needle) ?? false)
         );
         if (matchedChannel) {
-          setActiveLiveChannelId(matchedChannel.id);
           handleWatchLive(matchedChannel);
           showToast(`Watching ${matchedChannel.name}`);
           return;
         }
-        // No direct match — jump to Search with spoken query
         if (playerSession) setPlayerSession(null);
         setSearchQuery(intent.query);
         setPreviousRoute('search');
@@ -724,20 +682,19 @@ export default function App() {
         return;
       }
 
-      // General voice search query
       if (playerSession) setPlayerSession(null);
       setSearchQuery(intent.query);
       setPreviousRoute('search');
       setRoute('search');
       showToast(`Voice Search: "${intent.query}"`);
     },
-    [handlePlayMedia, handleWatchLive, liveChannels, playerSession, showToast]
+    [handleWatchLive, liveChannels, playerSession, showToast]
   );
 
   // Listen for direct Alexa / Fire OS Search Intents delivered from native MainActivity
   useEffect(() => {
     const onDirectAlexaIntent = (evt: Event) => {
-      if (voiceModalOpen) return; // VoiceSearchModal handles it when open
+      if (voiceModalOpen) return;
       const detail = (evt as CustomEvent<{ query?: string; autoPlay?: boolean }>).detail;
       if (!detail?.query) return;
       const phrase = detail.autoPlay ? `Play ${detail.query}` : detail.query;
@@ -795,13 +752,11 @@ export default function App() {
           active.click();
           return;
         }
-        if (route === 'live') {
-          const ch = liveChannels.find((c) => c.id === activeLiveChannelId) ?? liveChannels[0];
-          if (ch) handleWatchLive(ch);
-          return;
-        }
-        const featured = getMediaById(selectedTitleId) ?? MEDIA_CATALOG[0];
-        if (featured) handlePlayMedia(featured);
+        const targetChannel =
+          liveChannels.find((c) => c.id === activeLiveChannelId) ??
+          liveChannels.find((c) => c.id === selectedChannelId) ??
+          liveChannels[0];
+        if (targetChannel) handleWatchLive(targetChannel);
         return;
       }
 
@@ -876,43 +831,27 @@ export default function App() {
     handleBackFromDetail,
     handleChannelStep,
     handleNavigate,
-    handlePlayMedia,
     handleWatchLive,
     liveChannels,
     playerSession,
     route,
-    selectedTitleId,
+    selectedChannelId,
     showToast,
     voiceModalOpen,
   ]);
 
-  const activeDetailTitle = getMediaById(selectedTitleId) ?? getMediaById('solaris-drift')!;
-
-  const backdropUrl =
-    route === 'home'
-      ? homeBackdrop
-      : route === 'detail'
-        ? activeDetailTitle.backdrop
-        : null;
+  const activeDetailChannel = useMemo(
+    () => liveChannels.find((c) => c.id === selectedChannelId) ?? liveChannels[0] ?? null,
+    [liveChannels, selectedChannelId]
+  );
 
   return (
     <div className="safe-edge-root relative min-h-screen w-full overflow-x-hidden bg-surface text-on-surface">
-      {showSplash && <SplashScreen onDismiss={() => setShowSplash(false)} />}
-      {/* Full-Bleed Upper Widescreen Backdrop (Home & Title Detail) */}
-      {backdropUrl && (
-        <div className="pointer-events-none absolute inset-x-0 top-0 h-[420px] select-none sm:h-[520px] lg:h-[600px]">
-          <img
-            src={backdropUrl}
-            alt=""
-            aria-hidden="true"
-            decoding="async"
-            fetchPriority="high"
-            referrerPolicy="no-referrer"
-            className="h-full w-full object-cover object-center opacity-90 transition-opacity duration-300"
-          />
-          <div className="hero-vignette-left absolute inset-0" />
-          <div className="hero-vignette-bottom absolute inset-0" />
-        </div>
+      {showSplash && (
+        <SplashScreen
+          ready={liveChannels.length > 0}
+          onDismiss={() => setShowSplash(false)}
+        />
       )}
 
       <div className="ambient-bleed pointer-events-none absolute inset-0" />
@@ -943,27 +882,34 @@ export default function App() {
               {route === 'home' && (
                 <HomeView
                   layout={layout}
+                  liveChannels={liveChannels}
+                  recentChannelIds={recentChannelIds}
                   favoriteIds={favoriteIds}
-                  watchProgress={watchProgress}
+                  isSyncingPlaylists={isSyncingPlaylists}
+                  isSyncingEpg={isSyncingEpg}
+                  epgMatchedCount={epgMatchedCount}
                   onToggleFavorite={handleToggleFavorite}
                   onOpenDetail={handleOpenDetail}
-                  onPlayMedia={(item) => handlePlayMedia(item)}
-                  onTuneChannel={handleTuneChannel}
-                  onBackdropChange={setHomeBackdrop}
+                  onWatchLive={handleWatchLive}
+                  onOpenLiveGuide={handleOpenLiveGuide}
+                  onOpenSourcesSettings={handleOpenSourcesSettings}
                 />
               )}
 
               {route === 'detail' && (
                 <TitleDetailView
-                  title={activeDetailTitle}
+                  channel={activeDetailChannel}
                   backLabel={ROUTE_BACK_LABELS[previousRoute]}
-                  isSaved={favoriteIds.includes(activeDetailTitle.id)}
-                  watchProgress={watchProgress}
-                  onBack={handleBackFromDetail}
-                  onToggleFavorite={() =>
-                    handleToggleFavorite(activeDetailTitle.id, activeDetailTitle.title)
+                  isSaved={
+                    activeDetailChannel ? favoriteIds.includes(activeDetailChannel.id) : false
                   }
-                  onPlayEpisode={(ep) => handlePlayMedia(activeDetailTitle, ep)}
+                  onBack={handleBackFromDetail}
+                  onToggleFavorite={() => {
+                    if (activeDetailChannel) {
+                      handleToggleFavorite(activeDetailChannel.id, activeDetailChannel.name);
+                    }
+                  }}
+                  onWatchLive={handleWatchLive}
                 />
               )}
 
@@ -984,33 +930,36 @@ export default function App() {
               {route === 'movies' && (
                 <MoviesView
                   layout={layout}
+                  liveChannels={liveChannels}
                   favoriteIds={favoriteIds}
+                  isSyncingPlaylists={isSyncingPlaylists}
                   onToggleFavorite={handleToggleFavorite}
                   onOpenDetail={handleOpenDetail}
-                  onPlayMedia={(item) => handlePlayMedia(item)}
+                  onWatchLive={handleWatchLive}
+                  onOpenSourcesSettings={handleOpenSourcesSettings}
                 />
               )}
 
               {route === 'series' && (
                 <SeriesView
                   layout={layout}
+                  liveChannels={liveChannels}
+                  isSyncingPlaylists={isSyncingPlaylists}
                   onOpenDetail={handleOpenDetail}
-                  onPlayMedia={(item) => handlePlayMedia(item)}
+                  onWatchLive={handleWatchLive}
+                  onOpenSourcesSettings={handleOpenSourcesSettings}
                 />
               )}
 
               {route === 'favorites' && (
                 <FavoritesView
                   layout={layout}
+                  liveChannels={liveChannels}
                   favoriteIds={favoriteIds}
                   onRemoveFavorite={handleRemoveFavorite}
-                  onRestoreDefaults={() => {
-                    setFavoriteIds(DEFAULT_FAVORITE_IDS);
-                    showToast('Restored default favorites');
-                  }}
                   onOpenDetail={handleOpenDetail}
-                  onPlayMedia={(item) => handlePlayMedia(item)}
-                  onTuneChannel={handleTuneChannel}
+                  onWatchLive={handleWatchLive}
+                  onBrowseLive={() => handleNavigate('live')}
                 />
               )}
 
@@ -1022,7 +971,7 @@ export default function App() {
                   onQueryChange={setSearchQuery}
                   onActivateVoiceSearch={handleActivateVoiceSearch}
                   onOpenDetail={handleOpenDetail}
-                  onTuneChannel={handleTuneChannel}
+                  onWatchLive={handleWatchLive}
                 />
               )}
 
@@ -1148,7 +1097,6 @@ export default function App() {
             liveChannels={liveChannels}
             onSelectChannel={handleWatchLive}
             onSaveProgress={handleSaveProgress}
-            onPlayNextEpisode={handlePlayNextEpisode}
             onStreamDead={handleStreamDead}
             onChannelStep={handleChannelStep}
             onActivateVoiceSearch={handleActivateVoiceSearch}

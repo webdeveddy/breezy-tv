@@ -3,6 +3,7 @@ import { Bell, BellRing, Play, Radio, RefreshCw, SlidersHorizontal } from 'lucid
 import type { LiveChannel } from '../data/catalog';
 import { isLogoFailed, markLogoFailed } from '../services/m3uParser';
 import type { AdaptiveLayoutState } from '../services/windowClassEngine';
+import { ChannelArtwork } from './ChannelArtwork';
 
 interface LiveTvViewProps {
   layout: AdaptiveLayoutState;
@@ -70,7 +71,7 @@ export function LiveTvView({
   const [activeCategory, setActiveCategory] =
     useState<(typeof CATEGORIES)[number]>('All Channels');
   const [selectedChannelId, setSelectedChannelId] = useState<string>(
-    initialChannelId ?? channels[0]?.id ?? 'breezy-news'
+    initialChannelId ?? channels[0]?.id ?? ''
   );
   const [visibleLimit, setVisibleLimit] = useState<number>(pageSize);
   const [selectedShow, setSelectedShow] = useState<{
@@ -84,12 +85,7 @@ export function LiveTvView({
 
   const visibleChannels = useMemo(() => {
     if (activeCategory === 'All Channels') return channels;
-    return channels.filter((c) => {
-      if (activeCategory === 'Documentaries') {
-        return c.category === 'Documentaries' || c.category === 'Nature & 4K';
-      }
-      return c.category === activeCategory;
-    });
+    return channels.filter((c) => c.category === activeCategory);
   }, [activeCategory, channels]);
 
   const renderedChannels = useMemo(
@@ -131,18 +127,27 @@ export function LiveTvView({
   if (!activeChannel) {
     return (
       <div className="flex flex-1 flex-col items-center justify-center gap-5 rounded-2xl border border-outline bg-surface-container p-10 text-center">
-        <Radio className="h-10 w-10 text-primary" aria-hidden="true" />
-        <h1 className="font-headline text-2xl font-bold text-on-surface">No Active Live Sources</h1>
+        <Radio
+          className={`h-10 w-10 text-primary ${isSyncingPlaylists ? 'animate-pulse' : ''}`}
+          aria-hidden="true"
+        />
+        <h1 className="font-headline text-2xl font-bold text-on-surface">
+          {isSyncingPlaylists ? 'Loading Live TV Channels...' : 'No Active Live Sources'}
+        </h1>
         <p className="max-w-md font-body text-base text-on-surface-variant">
-          Enable built-in playlists or add a custom M3U, Xtream Codes, or HDHomeRun feed in Sources.
+          {isSyncingPlaylists
+            ? 'Fetching verified FTA and FAST channel playlists right now.'
+            : 'Enable built-in playlists or add a custom M3U, Xtream Codes, or HDHomeRun feed in Sources.'}
         </p>
-        <button
-          type="button"
-          onClick={onOpenSourcesSettings}
-          className="min-h-[48px] cursor-pointer rounded-full bg-primary px-7 py-3 font-body text-lg font-semibold text-on-primary shadow-xl focus:outline-none focus-visible:ring-4 focus-visible:ring-primary/50"
-        >
-          Manage Sources
-        </button>
+        {!isSyncingPlaylists && (
+          <button
+            type="button"
+            onClick={onOpenSourcesSettings}
+            className="min-h-[48px] cursor-pointer rounded-full bg-primary px-7 py-3 font-body text-lg font-semibold text-on-primary shadow-xl focus:outline-none focus-visible:ring-4 focus-visible:ring-primary/50"
+          >
+            Manage Sources
+          </button>
+        )}
       </div>
     );
   }
@@ -355,22 +360,12 @@ export function LiveTvView({
             className="sticky top-6 col-span-5 flex flex-col overflow-hidden rounded-2xl border border-outline bg-surface-container/90 shadow-2xl backdrop-blur-xl xl:col-span-5"
           >
             <div className="relative aspect-video w-full bg-surface-container-high">
-              <img
-                src={activeChannel.previewImage}
-                alt={`${activeChannel.name} live broadcast preview`}
-                referrerPolicy="no-referrer"
-                className="h-full w-full object-cover"
+              <ChannelArtwork
+                channel={activeChannel}
+                variant="hero"
+                showLiveBadge
+                showSourceBadge
               />
-              <div className="pointer-events-none absolute inset-0 bg-gradient-to-t from-black/75 via-transparent to-black/20" />
-              <div className="absolute top-3 left-3 inline-flex items-center gap-2 rounded-full border border-outline bg-surface-container/90 px-3 py-1 backdrop-blur-md">
-                <span className="h-2.5 w-2.5 rounded-full bg-live" aria-hidden="true" />
-                <span className="font-label text-xs font-semibold text-on-surface">LIVE NOW</span>
-              </div>
-              {activeChannel.sourceName && (
-                <span className="absolute right-3 bottom-3 rounded-md border border-outline bg-surface-container/90 px-2.5 py-1 font-label text-xs font-semibold text-primary backdrop-blur-md">
-                  {activeChannel.sourceName}
-                </span>
-              )}
             </div>
 
             <div className="flex flex-col gap-4 p-5">
@@ -438,13 +433,8 @@ export function LiveTvView({
           className="overflow-hidden rounded-2xl border border-outline bg-surface-container/90 shadow-xl"
         >
           <div className="relative aspect-[16/9] w-full bg-surface-container-high">
-            <img
-              src={activeChannel.previewImage}
-              alt={`${activeChannel.name} live preview`}
-              referrerPolicy="no-referrer"
-              className="h-full w-full object-cover"
-            />
-            <div className="pointer-events-none absolute inset-0 bg-gradient-to-t from-black/85 via-black/30 to-transparent" />
+            <ChannelArtwork channel={activeChannel} variant="hero" />
+            <div className="pointer-events-none absolute inset-0 bg-gradient-to-t from-black/85 via-black/25 to-transparent" />
             <div className="absolute inset-x-4 bottom-3 flex items-end justify-between gap-3">
               <div className="min-w-0">
                 <div className="flex items-center gap-2 font-label text-xs font-semibold text-primary">
@@ -609,18 +599,7 @@ export function LiveTvView({
 
         {/* Right 16:9 Live Preview Feed */}
         <div className="relative min-h-[210px] bg-surface-container-high lg:col-span-5 lg:min-h-[260px]">
-          <img
-            src={activeChannel.previewImage}
-            alt={`${activeChannel.name} live broadcast preview`}
-            referrerPolicy="no-referrer"
-            className="h-full w-full object-cover"
-          />
-          <div className="pointer-events-none absolute inset-0 bg-gradient-to-t from-black/55 via-transparent to-transparent" />
-          {activeChannel.sourceName && (
-            <span className="absolute right-4 bottom-4 rounded-md border border-outline bg-surface-container/90 px-3 py-1 font-label text-xs font-semibold text-primary backdrop-blur-md">
-              {activeChannel.sourceName}
-            </span>
-          )}
+          <ChannelArtwork channel={activeChannel} variant="hero" showSourceBadge />
         </div>
       </section>
 

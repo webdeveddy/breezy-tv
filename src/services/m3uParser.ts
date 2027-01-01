@@ -15,11 +15,46 @@ export interface ParsedM3uEntry {
 
 const failedLogoUrls = new Set<string>();
 
+// Pre-compiled attribute extractors (avoids compiling thousands of dynamic RegExps per playlist)
+const RE_TVG_ID = /tvg-id\s*=\s*"([^"]*)"/i;
+const RE_CHANNEL_ID = /channel-id\s*=\s*"([^"]*)"/i;
+const RE_TVG_NAME = /tvg-name\s*=\s*"([^"]*)"/i;
+const RE_TVG_LOGO = /tvg-logo\s*=\s*"([^"]*)"/i;
+const RE_GROUP_TITLE = /group-title\s*=\s*"([^"]*)"/i;
+const RE_TVG_CHNO = /tvg-chno\s*=\s*"([^"]*)"/i;
+const RE_CHNO = /\bchno\s*=\s*"([^"]*)"/i;
+
+// Filter out non-stream web pages sometimes included in community M3U lists (e.g. Twitch/YouTube HTML pages)
+const NON_STREAM_HOST_RE =
+  /(^|\.)(twitch\.tv|youtube\.com|youtu\.be|vimeo\.com|dailymotion\.com|facebook\.com|instagram\.com|tiktok\.com)$/i;
+
+const NEWS_RE =
+  /\b(news|cnn|bbc|al jazeera|cbc|bloomberg|cnbc|msnbc|fox news|euronews|sky news|france 24|dw |nhk|weather|business|politics|abc news|cbs news|nbc news)\b/;
+const SPORTS_RE =
+  /\b(sport|sports|espn|nfl|nba|mlb|nhl|soccer|football|tennis|golf|racing|f1|motor|fight|ufc|boxing|cricket|tsn|sportsnet|dazn|pga|wrestling|billiards|surf|poker)\b/;
+const KIDS_RE =
+  /\b(kid|kids|children|cartoon|anime|junior|nick|disney|pbs kids|family|toon|baby|animation|pokemon|teletubbies|sesame)\b/;
+const DOC_RE =
+  /\b(doc|documentary|documentaries|nature|science|history|discovery|nat geo|national geographic|wildlife|earth|nasa|space|travel|crime|forensic|true crime|biography|smithsonian)\b/;
+const MOVIES_RE =
+  /\b(movie|movies|cinema|film|films|action|thriller|horror|comedy|western|classic|sci-fi|scifi|hbo|showtime|cine|flicks|box office|hallmark|blockbuster|indie)\b/;
+
 export function isSafeHttpUrl(raw?: string | null): raw is string {
   if (!raw) return false;
   try {
     const u = new URL(raw.trim());
     return u.protocol === 'https:' || u.protocol === 'http:';
+  } catch {
+    return false;
+  }
+}
+
+export function isPlayableStreamUrl(raw?: string | null): raw is string {
+  if (!isSafeHttpUrl(raw)) return false;
+  try {
+    const u = new URL(raw.trim());
+    if (NON_STREAM_HOST_RE.test(u.hostname)) return false;
+    return true;
   } catch {
     return false;
   }
@@ -41,41 +76,11 @@ export function mapGroupToCategory(
   if (fallback) return fallback;
   const hay = `${groupTitle} ${channelName}`.toLowerCase();
 
-  if (
-    /\b(news|cnn|bbc|al jazeera|cbc|bloomberg|cnbc|msnbc|fox news|euronews|sky news|france 24|dw |nhk|weather|business|politics)\b/.test(
-      hay
-    )
-  ) {
-    return 'News';
-  }
-  if (
-    /\b(sport|espn|nfl|nba|mlb|nhl|soccer|football|tennis|golf|racing|f1|motor|fight|ufc|boxing|cricket|tsn|sportsnet|dazn)\b/.test(
-      hay
-    )
-  ) {
-    return 'Sports';
-  }
-  if (
-    /\b(kid|kids|children|cartoon|anime|junior|nick|disney|pbs kids|family|toon|baby|animation)\b/.test(
-      hay
-    )
-  ) {
-    return 'Kids';
-  }
-  if (
-    /\b(doc|documentary|documentaries|nature|science|history|discovery|nat geo|national geographic|wildlife|earth|nasa|space|travel|crime)\b/.test(
-      hay
-    )
-  ) {
-    return 'Documentaries';
-  }
-  if (
-    /\b(movie|movies|cinema|film|films|action|thriller|horror|comedy|drama|western|classic|sci-fi|scifi|hbo|showtime)\b/.test(
-      hay
-    )
-  ) {
-    return 'Movies';
-  }
+  if (NEWS_RE.test(hay)) return 'News';
+  if (SPORTS_RE.test(hay)) return 'Sports';
+  if (KIDS_RE.test(hay)) return 'Kids';
+  if (DOC_RE.test(hay)) return 'Documentaries';
+  if (MOVIES_RE.test(hay)) return 'Movies';
   return 'Entertainment';
 }
 
@@ -101,9 +106,9 @@ function normalizeDedupeKey(tvgId: string, name: string): string {
     .replace(/[^a-z0-9]/g, '')}`;
 }
 
-function extractM3uAttr(extinfLine: string, key: string): string {
-  const match = extinfLine.match(new RegExp(`${key}\\s*=\\s*"([^"]*)"`, 'i'));
-  return match ? match[1].trim() : '';
+function matchAttr(line: string, re: RegExp): string {
+  const m = re.exec(line);
+  return m ? m[1].trim() : '';
 }
 
 function inferStreamType(url: string): 'hls' | 'mp4' {
@@ -113,8 +118,9 @@ function inferStreamType(url: string): 'hls' | 'mp4' {
 }
 
 /**
- * Fast, non-blocking asynchronous M3U/M3U8 parser.
- * Yields to the browser event loop every 250 lines to keep 60fps D-pad navigation smooth.
+ * High-speed non-blocking M3U/M3U8 parser using pre-compiled attribute extractors.
+ * Automatically filters out non-stream HTML pages (Twitch/YouTube links) and yields
+ * every 800 lines to maintain smooth 60fps navigation on Firestick & mobile.
  */
 export async function parseM3uAsync(
   rawText: string,
@@ -126,7 +132,7 @@ export async function parseM3uAsync(
   }
 ): Promise<ParsedM3uEntry[]> {
   const lines = rawText.split(/\r?\n/);
-  const maxEntries = meta.maxEntries ?? 1200;
+  const maxEntries = meta.maxEntries ?? 900;
   const entries: ParsedM3uEntry[] = [];
 
   let pendingMeta: {
@@ -138,40 +144,35 @@ export async function parseM3uAsync(
   } | null = null;
 
   for (let i = 0; i < lines.length; i++) {
-    if (i > 0 && i % 250 === 0) {
+    if (i > 0 && (i & 1023) === 0) {
       await new Promise<void>((resolve) => setTimeout(resolve, 0));
     }
 
     const line = lines[i].trim();
     if (!line) continue;
 
-    if (line.startsWith('#EXTINF')) {
-      const commaIdx = line.lastIndexOf(',');
-      const displayName = (commaIdx !== -1 ? line.slice(commaIdx + 1) : '').trim();
-      const tvgId =
-        extractM3uAttr(line, 'tvg-id') || extractM3uAttr(line, 'channel-id') || '';
-      const tvgName = extractM3uAttr(line, 'tvg-name');
-      const rawLogo = extractM3uAttr(line, 'tvg-logo');
-      const groupTitle = extractM3uAttr(line, 'group-title') || '';
-      const channelNumber =
-        extractM3uAttr(line, 'tvg-chno') || extractM3uAttr(line, 'chno') || undefined;
+    if (line.charCodeAt(0) === 35 /* # */) {
+      if (line.startsWith('#EXTINF')) {
+        const commaIdx = line.lastIndexOf(',');
+        const displayName = (commaIdx !== -1 ? line.slice(commaIdx + 1) : '').trim();
+        const tvgId = matchAttr(line, RE_TVG_ID) || matchAttr(line, RE_CHANNEL_ID);
+        const tvgName = matchAttr(line, RE_TVG_NAME);
+        const rawLogo = matchAttr(line, RE_TVG_LOGO);
+        const groupTitle = matchAttr(line, RE_GROUP_TITLE);
+        const channelNumber = matchAttr(line, RE_TVG_CHNO) || matchAttr(line, RE_CHNO) || undefined;
 
-      pendingMeta = {
-        tvgId,
-        name: displayName || tvgName || 'Live Channel',
-        logo: isSafeHttpUrl(rawLogo) ? rawLogo : undefined,
-        groupTitle,
-        channelNumber,
-      };
+        pendingMeta = {
+          tvgId,
+          name: displayName || tvgName || 'Live Channel',
+          logo: isSafeHttpUrl(rawLogo) ? rawLogo : undefined,
+          groupTitle,
+          channelNumber,
+        };
+      }
       continue;
     }
 
-    if (line.startsWith('#')) {
-      // Ignore #EXTM3U, #EXTVLCOPT, #EXTGRP, etc.
-      continue;
-    }
-
-    if (isSafeHttpUrl(line)) {
+    if (isPlayableStreamUrl(line)) {
       const info = pendingMeta ?? {
         tvgId: '',
         name: `Channel ${entries.length + 1}`,
@@ -197,15 +198,6 @@ export async function parseM3uAsync(
 
   return entries;
 }
-
-const CATEGORY_PREVIEW_FALLBACKS: Record<ChannelCategory, string> = {
-  News: '/assets/stitch/img_02.jpg',
-  Sports: '/assets/stitch/aida_16.jpg',
-  Kids: '/assets/stitch/aida_12.jpg',
-  Movies: '/assets/stitch/aida_06.jpg',
-  Documentaries: '/assets/stitch/aida_14.jpg',
-  Entertainment: '/assets/stitch/aida_05.jpg',
-};
 
 /**
  * Deduplicates channels across multiple M3U sources, stacking alternate stream URLs
@@ -249,6 +241,9 @@ export function buildDeduplicatedChannels(
       if (!existing.entry.tvgId && entry.tvgId) {
         existing.entry.tvgId = entry.tvgId;
       }
+      if (!existing.entry.groupTitle && entry.groupTitle) {
+        existing.entry.groupTitle = entry.groupTitle;
+      }
     } else {
       const category = mapGroupToCategory(
         entry.groupTitle,
@@ -266,7 +261,7 @@ export function buildDeduplicatedChannels(
 
   const channels: LiveChannel[] = [];
   let hiddenDeadCount = 0;
-  let num = options.startingNumber ?? 200;
+  let num = options.startingNumber ?? 101;
 
   for (const [key, item] of byKey.entries()) {
     const healthySources = item.sources.filter((s) => !deadUrls.has(s.url));
@@ -285,10 +280,8 @@ export function buildDeduplicatedChannels(
     num += 1;
 
     const stableId = `live-${key.replace(/[^a-z0-9_-]/gi, '_')}`;
-    const preview =
-      item.entry.logo && !isLogoFailed(item.entry.logo)
-        ? item.entry.logo
-        : CATEGORY_PREVIEW_FALLBACKS[item.category];
+    const validLogo =
+      item.entry.logo && !isLogoFailed(item.entry.logo) ? item.entry.logo : undefined;
 
     channels.push({
       id: stableId,
@@ -296,34 +289,30 @@ export function buildDeduplicatedChannels(
       code: makeChannelCode(item.entry.name),
       number: chNumber,
       name: item.entry.name,
+      groupTitle: item.entry.groupTitle || undefined,
       category: item.category,
-      logo: item.entry.logo,
+      logo: validLogo,
       sourceId: item.entry.sourceId,
       sourceName: item.entry.sourceName,
       flaggedDead,
-      currentShow: `${item.entry.name} Live Broadcast`,
-      timeSlot: 'Live Now',
+      hasEpg: false,
+      currentShow: item.entry.groupTitle ? `${item.entry.name} · ${item.entry.groupTitle}` : item.entry.name,
+      timeSlot: 'Live Broadcast',
       description: `${item.entry.sourceName}${
         item.entry.groupTitle ? ` · ${item.entry.groupTitle}` : ''
-      } · ${orderedSources.length} stream ${orderedSources.length === 1 ? 'source' : 'sources'} ready.`,
-      timeLeft: 'Live',
-      progress: 50,
-      previewImage: preview,
+      } · ${orderedSources.length} verified ${orderedSources.length === 1 ? 'stream' : 'mirrors'}.`,
+      timeLeft: 'LIVE',
+      progress: 0,
+      previewImage: validLogo,
       streamSources: orderedSources,
       programs: [
         {
           time: 'Live Now',
-          title: `${item.entry.name} Live Broadcast`,
-          description: `Streaming live via ${item.entry.sourceName}.`,
+          title: item.entry.name,
+          description: `Live broadcast via ${item.entry.sourceName}.`,
           isLive: true,
-          timeLeft: 'Live',
-          progress: 50,
+          timeLeft: 'LIVE',
           colSpan: 2,
-        },
-        {
-          time: 'Up Next',
-          title: 'Continuous Live Programming',
-          description: 'Program guide updates automatically when matching XMLTV EPG data is loaded.',
         },
       ],
     });

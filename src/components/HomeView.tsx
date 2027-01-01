@@ -1,335 +1,537 @@
 import { useMemo, useState } from 'react';
-import { Check, Play, Plus } from 'lucide-react';
-import {
-  CONTINUE_WATCHING_IDS,
-  LIVE_CHANNELS,
-  TRENDING_IDS,
-  getMediaById,
-  type LiveChannel,
-  type MediaTitle,
-} from '../data/catalog';
-import {
-  formatRemainingTime,
-  type WatchProgressMap,
-} from '../services/playbackStore';
-import { BreezyBrandLockup } from './BreezyBrandLogo';
-import { TvImage } from './TvImage';
-import { VirtualRow } from './VirtualRow';
+import { Bookmark, Check, Info, Play, Radio, SlidersHorizontal } from 'lucide-react';
+import type { LiveChannel } from '../data/catalog';
 import type { AdaptiveLayoutState } from '../services/windowClassEngine';
+import { BreezyBrandLockup } from './BreezyBrandLogo';
+import { ChannelArtwork } from './ChannelArtwork';
 
 interface HomeViewProps {
   layout: AdaptiveLayoutState;
+  liveChannels: LiveChannel[];
+  recentChannelIds: string[];
   favoriteIds: string[];
-  watchProgress: WatchProgressMap;
+  isSyncingPlaylists: boolean;
+  isSyncingEpg: boolean;
+  epgMatchedCount: number;
   onToggleFavorite: (id: string, label: string) => void;
   onOpenDetail: (id: string) => void;
-  onPlayMedia: (item: MediaTitle) => void;
-  onTuneChannel: (channel: LiveChannel) => void;
-  onBackdropChange: (backdropUrl: string) => void;
+  onWatchLive: (channel: LiveChannel) => void;
+  onOpenLiveGuide: (channel?: LiveChannel) => void;
+  onOpenSourcesSettings: () => void;
 }
 
 export function HomeView({
   layout,
+  liveChannels,
+  recentChannelIds,
   favoriteIds,
-  watchProgress,
+  isSyncingPlaylists,
+  isSyncingEpg,
+  epgMatchedCount,
   onToggleFavorite,
   onOpenDetail,
-  onPlayMedia,
-  onTuneChannel,
-  onBackdropChange,
+  onWatchLive,
+  onOpenLiveGuide,
+  onOpenSourcesSettings,
 }: HomeViewProps) {
-  const defaultHero = getMediaById('solaris-drift')!;
-  const [heroItem, setHeroItem] = useState<MediaTitle>(defaultHero);
-  const [focusedCwId, setFocusedCwId] = useState<string>('neon-harbor');
+  const [selectedHeroId, setSelectedHeroId] = useState<string | null>(null);
 
-  const selectHero = (item: MediaTitle) => {
-    setHeroItem(item);
-    onBackdropChange(item.backdrop);
-  };
-
-  // Build Continue Watching dynamically from persistent watchProgress (auto-removes >92% completed)
-  const continueWatching = useMemo(() => {
-    const activeIds = new Set<string>();
-    const entries: { item: MediaTitle; progress: number; timeLeft: string; updatedAt: number }[] =
-      [];
-
-    for (const entry of Object.values(watchProgress)) {
-      if (activeIds.has(entry.mediaId)) continue;
-      const media = getMediaById(entry.mediaId);
-      if (!media) continue;
-      activeIds.add(entry.mediaId);
-      entries.push({
-        item: media,
-        progress: entry.percent,
-        timeLeft: formatRemainingTime(entry.positionSec, entry.durationSec),
-        updatedAt: entry.updatedAt,
-      });
-    }
-
-    if (entries.length === 0) {
-      return CONTINUE_WATCHING_IDS.map((id) => getMediaById(id))
-        .filter((item): item is MediaTitle => Boolean(item))
-        .map((item) => ({
-          item,
-          progress: item.continueWatching?.progress ?? 40,
-          timeLeft: item.continueWatching?.timeLeft ?? '25m left',
-          updatedAt: 0,
-        }));
-    }
-
-    return entries.sort((a, b) => b.updatedAt - a.updatedAt).slice(0, 4);
-  }, [watchProgress]);
-
-  const trending = useMemo(
-    () =>
-      TRENDING_IDS.map((id) => getMediaById(id)).filter(
-        (item): item is MediaTitle => Boolean(item)
-      ),
-    []
+  const channelById = useMemo(
+    () => new Map(liveChannels.map((ch) => [ch.id, ch])),
+    [liveChannels]
   );
 
-  const isHeroSaved = favoriteIds.includes(heroItem.id);
+  const heroChannel = useMemo(() => {
+    if (selectedHeroId) {
+      const found = channelById.get(selectedHeroId);
+      if (found) return found;
+    }
+    return liveChannels[0] ?? null;
+  }, [channelById, liveChannels, selectedHeroId]);
+
+  const recentChannels = useMemo(
+    () =>
+      recentChannelIds
+        .map((id) => channelById.get(id))
+        .filter((ch): ch is LiveChannel => Boolean(ch))
+        .slice(0, 8),
+    [channelById, recentChannelIds]
+  );
+
+  const liveNowRow = useMemo(() => liveChannels.slice(0, 12), [liveChannels]);
+
+  const movieChannels = useMemo(
+    () => liveChannels.filter((c) => c.category === 'Movies').slice(0, 12),
+    [liveChannels]
+  );
+
+  const newsSportsRow = useMemo(
+    () =>
+      liveChannels
+        .filter((c) => c.category === 'News' || c.category === 'Sports')
+        .slice(0, 12),
+    [liveChannels]
+  );
+
+  const entertainmentKidsRow = useMemo(
+    () =>
+      liveChannels
+        .filter(
+          (c) =>
+            c.category === 'Entertainment' ||
+            c.category === 'Documentaries' ||
+            c.category === 'Kids'
+        )
+        .slice(0, 12),
+    [liveChannels]
+  );
+
+  const isHeroSaved = heroChannel ? favoriteIds.includes(heroChannel.id) : false;
+
+  // Responsive card grid columns derived dynamically from Material 3 Window Size Class
+  const rowCols = Math.max(1, Math.min(layout.cardColumns, 4));
+  const compactScroll = layout.useBottomNav;
+
+  if (!heroChannel) {
+    return (
+      <div className="flex flex-1 min-w-0 flex-col gap-8">
+        {!layout.useBottomNav && (
+          <header className="flex items-center justify-between gap-4">
+            <BreezyBrandLockup size="md" />
+          </header>
+        )}
+
+        {isSyncingPlaylists ? (
+          <div className="flex flex-col gap-6" aria-label="Loading live channels">
+            <div className="h-[300px] animate-pulse rounded-3xl border border-outline bg-surface-container sm:h-[360px]" />
+            <div className="grid grid-cols-1 gap-5 sm:grid-cols-2 lg:grid-cols-4">
+              {[0, 1, 2, 3].map((idx) => (
+                <div
+                  key={idx}
+                  className="aspect-video animate-pulse rounded-2xl border border-outline bg-surface-container"
+                />
+              ))}
+            </div>
+          </div>
+        ) : (
+          <div className="flex flex-col items-center justify-center gap-5 rounded-3xl border border-outline bg-surface-container p-10 text-center">
+            <Radio className="h-10 w-10 text-primary" aria-hidden="true" />
+            <h1 className="font-headline text-2xl font-bold text-on-surface">
+              Connect Live TV Sources
+            </h1>
+            <p className="max-w-md font-body text-base text-on-surface-variant">
+              Enable built-in verified playlists or add your own M3U, Xtream Codes, or HDHomeRun
+              tuner to start watching live channels.
+            </p>
+            <button
+              type="button"
+              onClick={onOpenSourcesSettings}
+              className="inline-flex min-h-[48px] cursor-pointer items-center gap-2 rounded-full bg-primary px-7 py-3 font-body text-base font-semibold text-on-primary shadow-xl focus:outline-none focus-visible:ring-4 focus-visible:ring-primary/50"
+            >
+              <SlidersHorizontal className="h-5 w-5" aria-hidden="true" />
+              <span>Open Sources &amp; EPG</span>
+            </button>
+          </div>
+        )}
+      </div>
+    );
+  }
 
   return (
-    <div className="relative flex flex-1 min-w-0 flex-col justify-between gap-8">
-      {/* Brand Header (hidden on Compact phones where MobileTopBar displays it) */}
+    <div className="flex flex-1 min-w-0 flex-col gap-8 lg:gap-11">
+      {/* Desktop / Tablet / TV Header with Breezy TV Brand Identity */}
       {!layout.useBottomNav && (
-        <header className="flex items-center justify-between gap-6">
+        <header className="flex flex-wrap items-center justify-between gap-4">
           <BreezyBrandLockup size="md" />
+          <div className="flex items-center gap-3">
+            <span className="font-body text-sm font-medium text-on-surface-variant tabular-nums">
+              {isSyncingPlaylists
+                ? `Loading playlists · ${liveChannels.length} channels ready`
+                : isSyncingEpg
+                  ? `${liveChannels.length} live channels · Syncing TV guide...`
+                  : `${liveChannels.length} live channels · ${epgMatchedCount} EPG synced`}
+            </span>
+            <button
+              type="button"
+              onClick={onOpenSourcesSettings}
+              className="inline-flex min-h-[40px] cursor-pointer items-center gap-2 rounded-full border border-outline bg-surface-container px-4 py-2 font-label text-sm font-semibold text-on-surface transition-colors hover:border-primary focus:outline-none focus-visible:ring-2 focus-visible:ring-primary"
+            >
+              <SlidersHorizontal className="h-4 w-4 text-primary" aria-hidden="true" />
+              <span>Sources</span>
+            </button>
+          </div>
         </header>
       )}
 
-      {/* Upper Full-Bleed Hero Showcase */}
+      {/* 1. Featured Live Broadcast Hero Showcase */}
       <section
-        aria-label="Featured Title"
-        className="relative flex max-w-3xl flex-col justify-end gap-4 pt-1 pb-2 lg:min-h-[310px]"
+        aria-label="Featured Live Broadcast"
+        className="grid grid-cols-1 overflow-hidden rounded-3xl border border-outline bg-surface-container/90 shadow-2xl backdrop-blur-xl lg:grid-cols-12"
       >
-        <div className="flex items-center gap-3">
-          <span className="font-label text-sm font-semibold tracking-[0.08em] text-primary">
-            {heroItem.kicker}
-          </span>
-        </div>
+        <div className="flex flex-col justify-between gap-5 p-6 sm:p-8 lg:col-span-7 lg:p-10">
+          <div className="flex flex-col gap-3">
+            <div className="flex flex-wrap items-center gap-2.5">
+              <span className="inline-flex items-center gap-2 rounded-full border border-outline bg-surface-container-high px-3.5 py-1">
+                <span className="h-2.5 w-2.5 rounded-full bg-live" aria-hidden="true" />
+                <span className="font-label text-xs font-bold tracking-wider text-on-surface uppercase">
+                  Live Now
+                </span>
+              </span>
+              <span className="font-label text-sm font-semibold text-primary tabular-nums sm:text-base">
+                CH {heroChannel.number} · {heroChannel.name}
+              </span>
+              <span className="font-body text-sm text-on-surface-variant">
+                {heroChannel.category}
+              </span>
+            </div>
 
-        <h1 className="font-display text-[36px] font-bold leading-[1.1] tracking-tight text-on-surface text-balance sm:text-[48px] lg:text-[64px]">
-          {heroItem.title}
-        </h1>
+            <h1 className="font-display text-[28px] font-bold leading-[1.08] tracking-[-0.02em] text-on-surface text-balance sm:text-[38px] lg:text-[46px]">
+              {heroChannel.currentShow}
+            </h1>
 
-        {/* 1-Line Clean Metadata Bar */}
-        <div className="flex flex-wrap items-center gap-x-3 gap-y-2 font-label text-base font-semibold text-on-surface-variant tabular-nums lg:text-[20px]">
-          <span>{heroItem.year}</span>
-          <span aria-hidden="true">·</span>
-          <span>{heroItem.rating}</span>
-          <span aria-hidden="true">·</span>
-          <span>{heroItem.duration}</span>
-          <span aria-hidden="true">·</span>
-          <span className="text-accent-teal">{heroItem.quality}</span>
-        </div>
+            <p className="line-clamp-3 max-w-2xl font-body text-base leading-relaxed text-on-surface-variant text-pretty sm:text-lg">
+              {heroChannel.description}
+            </p>
+          </div>
 
-        {/* 2-Line Synopsis */}
-        <p className="line-clamp-2 max-w-2xl font-body text-[18px] leading-relaxed text-on-surface-variant text-pretty lg:text-[21px]">
-          {heroItem.synopsis}
-        </p>
-
-        {/* Hero Pill CTAs */}
-        <div className="flex flex-wrap items-center gap-4 pt-2">
-          <button
-            type="button"
-            onClick={() => onOpenDetail(heroItem.id)}
-            className="inline-flex cursor-pointer items-center justify-center gap-3 rounded-full bg-primary px-8 py-3.5 font-body text-[20px] font-semibold text-on-primary shadow-xl transition-transform duration-150 ease-[cubic-bezier(0.2,0,0,1)] hover:scale-105 focus:scale-105 focus:outline-none focus-visible:ring-4 focus-visible:ring-primary/50 whitespace-nowrap"
-          >
-            <Play className="h-6 w-6 fill-current" aria-hidden="true" />
-            <span>Play Now</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => onToggleFavorite(heroItem.id, heroItem.title)}
-            aria-pressed={isHeroSaved}
-            className={`inline-flex cursor-pointer items-center justify-center gap-3 rounded-full border px-8 py-3.5 font-body text-[20px] font-semibold backdrop-blur-md transition-transform duration-150 ease-[cubic-bezier(0.2,0,0,1)] hover:scale-105 focus:scale-105 focus:outline-none focus-visible:ring-2 focus-visible:ring-primary whitespace-nowrap ${
-              isHeroSaved
-                ? 'border-primary bg-primary/15 text-primary'
-                : 'border-outline bg-secondary/85 text-on-secondary'
-            }`}
-          >
-            {isHeroSaved ? (
-              <Check className="h-6 w-6" aria-hidden="true" />
-            ) : (
-              <Plus className="h-6 w-6" aria-hidden="true" />
+          <div className="flex flex-col gap-4">
+            {heroChannel.hasEpg && heroChannel.progress > 0 && (
+              <div className="flex items-center gap-3">
+                <div className="h-1.5 flex-1 overflow-hidden rounded-full bg-surface-container-high">
+                  <div
+                    className="h-full rounded-full bg-primary transition-[width] duration-200"
+                    style={{ width: `${heroChannel.progress}%` }}
+                  />
+                </div>
+                <span className="font-label text-xs font-semibold text-primary tabular-nums">
+                  {heroChannel.timeLeft}
+                </span>
+              </div>
             )}
-            <span>{isHeroSaved ? 'In My List' : 'My List'}</span>
-          </button>
+
+            <div className="flex flex-wrap items-center gap-3">
+              <button
+                type="button"
+                onClick={() => onWatchLive(heroChannel)}
+                className="inline-flex min-h-[48px] cursor-pointer items-center justify-center gap-2.5 rounded-full bg-primary px-7 py-3 font-body text-base font-semibold text-on-primary shadow-xl transition-transform duration-150 hover:scale-[1.03] focus:scale-[1.03] focus:outline-none focus-visible:ring-4 focus-visible:ring-primary/50 sm:px-8 sm:text-lg whitespace-nowrap"
+              >
+                <Play className="h-5 w-5 fill-current" aria-hidden="true" />
+                <span>Watch Live</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => onOpenDetail(heroChannel.id)}
+                className="inline-flex min-h-[48px] cursor-pointer items-center justify-center gap-2 rounded-full border border-outline bg-secondary/85 px-6 py-3 font-body text-base font-semibold text-on-secondary transition-colors hover:border-primary focus:outline-none focus-visible:ring-2 focus-visible:ring-primary whitespace-nowrap"
+              >
+                <Info className="h-5 w-5" aria-hidden="true" />
+                <span>Guide &amp; Details</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => onToggleFavorite(heroChannel.id, heroChannel.name)}
+                aria-pressed={isHeroSaved}
+                className={`inline-flex min-h-[48px] cursor-pointer items-center justify-center gap-2 rounded-full border px-5 py-3 font-body text-base font-semibold transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-primary whitespace-nowrap ${
+                  isHeroSaved
+                    ? 'border-primary bg-primary/15 text-primary'
+                    : 'border-outline bg-surface-container-low text-on-surface hover:border-primary'
+                }`}
+              >
+                {isHeroSaved ? (
+                  <Check className="h-5 w-5" aria-hidden="true" />
+                ) : (
+                  <Bookmark className="h-5 w-5" aria-hidden="true" />
+                )}
+                <span>{isHeroSaved ? 'In My List' : 'My List'}</span>
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <div className="relative min-h-[200px] border-t border-outline lg:col-span-5 lg:min-h-[300px] lg:border-t-0 lg:border-l">
+          <ChannelArtwork
+            channel={heroChannel}
+            variant="hero"
+            showLiveBadge
+            showSourceBadge
+          />
         </div>
       </section>
 
-      {/* Horizontal Content Rows */}
-      <div className="flex flex-col gap-10">
-        {/* Row 1: Continue Watching */}
-        <section aria-labelledby="row-continue-watching" className="flex flex-col gap-4">
-          <h2
-            id="row-continue-watching"
-            className="font-headline text-[26px] font-bold tracking-tight text-on-surface lg:text-[32px]"
-          >
-            Continue Watching
-          </h2>
+      {/* 2. Recently Watched Row (Only rendered when user has genuinely tuned channels) */}
+      {recentChannels.length > 0 && (
+        <section aria-labelledby="recent-heading" className="flex flex-col gap-4">
+          <div className="flex items-center justify-between gap-4">
+            <h2
+              id="recent-heading"
+              className="font-headline text-[22px] font-bold text-on-surface sm:text-[26px]"
+            >
+              Recently Watched
+            </h2>
+          </div>
 
-          <VirtualRow
-            items={continueWatching}
-            itemWidthPx={320}
-            className="grid items-start gap-5 pt-1"
-            style={{
-              gridTemplateColumns: `repeat(${layout.cardColumns}, minmax(0, 1fr))`,
-            }}
-            getKey={(entry) => entry.item.id}
-            renderItem={({ item, progress, timeLeft }) => {
-              const isHighlighted = focusedCwId === item.id;
-              return (
-                <div className="flex flex-col gap-3">
-                  <button
-                    type="button"
-                    onFocus={() => {
-                      setFocusedCwId(item.id);
-                      selectHero(item);
-                    }}
-                    onMouseEnter={() => {
-                      setFocusedCwId(item.id);
-                      selectHero(item);
-                    }}
-                    onClick={() => onPlayMedia(item)}
-                    className={`group relative block aspect-video w-full cursor-pointer overflow-hidden rounded-2xl bg-surface-container text-left transition-transform duration-150 ease-[cubic-bezier(0.2,0,0,1)] focus:scale-[1.06] focus:outline-none focus:ring-[3px] focus:ring-primary ${
-                      isHighlighted
-                        ? 'scale-[1.04] ring-[3px] ring-primary tv-focus-card'
-                        : 'border border-outline hover:scale-[1.05] hover:ring-[3px] hover:ring-primary'
-                    }`}
-                  >
-                    <TvImage
-                      src={item.cardImage}
-                      alt={item.title}
-                      width={480}
-                      height={270}
-                      priority="high"
-                    />
-                    <div className="absolute inset-x-0 bottom-0 h-1.5 bg-surface-container-high/90">
-                      <div className="h-full bg-primary" style={{ width: `${progress}%` }} />
-                    </div>
-                  </button>
-                  <div className="flex items-center justify-between gap-2 pt-0.5">
-                    <span
-                      className={`truncate font-headline text-[20px] font-semibold transition-colors ${
-                        isHighlighted ? 'text-on-surface' : 'text-on-surface-variant'
-                      }`}
-                    >
-                      {item.title}
-                    </span>
-                    <span
-                      className={`shrink-0 font-body text-base font-medium tabular-nums ${
-                        isHighlighted ? 'text-primary' : 'text-on-surface-variant'
-                      }`}
-                    >
-                      {timeLeft}
-                    </span>
-                  </div>
-                </div>
-              );
-            }}
-          />
-        </section>
-
-        {/* Row 2: Trending Now (2:3 Poster Cards) */}
-        <section aria-labelledby="row-trending-now" className="flex flex-col gap-4">
-          <h2
-            id="row-trending-now"
-            className="font-headline text-[26px] font-bold tracking-tight text-on-surface lg:text-[32px]"
-          >
-            Trending Now
-          </h2>
-
-          <VirtualRow
-            items={trending}
-            itemWidthPx={210}
-            className="grid gap-4 sm:gap-5"
-            style={{
-              gridTemplateColumns: `repeat(${layout.posterColumns}, minmax(0, 1fr))`,
-            }}
-            getKey={(item) => item.id}
-            renderItem={(item) => (
-              <button
-                type="button"
-                onFocus={() => selectHero(item)}
-                onMouseEnter={() => selectHero(item)}
-                onClick={() => onOpenDetail(item.id)}
-                className="group flex w-full cursor-pointer flex-col gap-2.5 text-left focus:outline-none"
-              >
-                <div className="relative aspect-[2/3] w-full overflow-hidden rounded-2xl border border-outline bg-surface-container transition-transform duration-150 ease-[cubic-bezier(0.2,0,0,1)] group-hover:scale-[1.06] group-hover:ring-[3px] group-hover:ring-primary group-focus:scale-[1.06] group-focus:ring-[3px] group-focus:ring-primary group-focus:tv-focus-card">
-                  <TvImage
-                    src={item.posterImage}
-                    alt={item.title}
-                    width={300}
-                    height={450}
-                    priority="low"
-                  />
-                  <div className="absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/85 via-black/35 to-transparent p-3 pt-10">
-                    <span className="block truncate font-headline text-base font-semibold text-on-surface">
-                      {item.title}
-                    </span>
-                    <span className="block truncate font-body text-xs text-on-surface-variant">
-                      {item.subGenreLabel} · {item.quality}
-                    </span>
-                  </div>
-                </div>
-              </button>
-            )}
-          />
-        </section>
-
-        {/* Row 3: Live Channels */}
-        <section aria-labelledby="row-live-channels" className="flex flex-col gap-4">
-          <h2
-            id="row-live-channels"
-            className="font-headline text-[26px] font-bold tracking-tight text-on-surface lg:text-[32px]"
-          >
-            Live Channels
-          </h2>
           <div
-            className="grid gap-4 sm:gap-5"
-            style={{
-              gridTemplateColumns: `repeat(${layout.cardColumns}, minmax(0, 1fr))`,
-            }}
+            className={
+              compactScroll
+                ? 'flex gap-4 overflow-x-auto pb-2'
+                : 'grid items-stretch gap-5'
+            }
+            style={
+              compactScroll
+                ? undefined
+                : { gridTemplateColumns: `repeat(${rowCols}, minmax(0, 1fr))` }
+            }
           >
-            {LIVE_CHANNELS.map((ch) => (
+            {recentChannels.map((ch) => (
               <button
-                key={ch.id}
+                key={`recent-${ch.id}`}
                 type="button"
-                onClick={() => onTuneChannel(ch)}
-                className="group flex cursor-pointer flex-col gap-3 rounded-2xl border border-outline bg-surface-container p-5 text-left transition-transform duration-150 ease-[cubic-bezier(0.2,0,0,1)] hover:scale-[1.04] hover:ring-[3px] hover:ring-primary focus:scale-[1.04] focus:outline-none focus:ring-[3px] focus:ring-primary focus:tv-focus-card"
+                onFocus={() => setSelectedHeroId(ch.id)}
+                onMouseEnter={() => setSelectedHeroId(ch.id)}
+                onClick={() => onWatchLive(ch)}
+                className={`group flex cursor-pointer flex-col overflow-hidden rounded-2xl border border-outline bg-surface-container text-left transition-transform duration-150 hover:scale-[1.03] hover:border-primary focus:scale-[1.03] focus:outline-none focus-visible:ring-[3px] focus-visible:ring-primary ${
+                  compactScroll ? 'w-[240px] shrink-0' : 'h-full'
+                }`}
               >
-                <div className="flex items-center justify-between gap-3">
-                  <div className="flex min-w-0 items-center gap-3">
-                    <span className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl border border-outline bg-surface-container-high font-headline text-base font-bold text-primary">
-                      {ch.code}
-                    </span>
-                    <span className="truncate font-headline text-[20px] font-semibold text-on-surface">
-                      {ch.name}
-                    </span>
-                  </div>
-                  <span className="inline-flex shrink-0 items-center gap-1.5 font-label text-xs font-semibold tracking-wide text-on-surface">
-                    <span className="h-2.5 w-2.5 rounded-full bg-live" aria-hidden="true" />
-                    LIVE
-                  </span>
+                <div className="aspect-video w-full">
+                  <ChannelArtwork channel={ch} showLiveBadge showSourceBadge />
                 </div>
-                <span className="truncate font-body text-base text-on-surface-variant">
-                  {ch.currentShow}
-                </span>
-                <div className="h-1.5 w-full overflow-hidden rounded-full bg-surface-container-high">
-                  <div
-                    className="h-full rounded-full bg-primary"
-                    style={{ width: `${ch.progress}%` }}
-                  />
+                <div className="flex flex-col gap-1 p-3.5 sm:p-4">
+                  <div className="flex items-center justify-between gap-2 font-label text-xs font-semibold text-primary tabular-nums">
+                    <span>CH {ch.number}</span>
+                    <span>{ch.timeLeft}</span>
+                  </div>
+                  <span className="truncate font-headline text-base font-semibold text-on-surface sm:text-lg">
+                    {ch.name}
+                  </span>
+                  <span className="truncate font-body text-xs text-on-surface-variant sm:text-sm">
+                    {ch.currentShow}
+                  </span>
                 </div>
               </button>
             ))}
           </div>
         </section>
-      </div>
+      )}
+
+      {/* 3. Live Now · Top Guide-Synced Channels */}
+      <section aria-labelledby="live-now-heading" className="flex flex-col gap-4">
+        <div className="flex items-center justify-between gap-4">
+          <h2
+            id="live-now-heading"
+            className="font-headline text-[22px] font-bold text-on-surface sm:text-[26px]"
+          >
+            Live Now
+          </h2>
+          <button
+            type="button"
+            onClick={() => onOpenLiveGuide(heroChannel)}
+            className="min-h-[40px] cursor-pointer rounded-full px-3 font-label text-sm font-semibold text-primary hover:underline focus:outline-none focus-visible:ring-2 focus-visible:ring-primary"
+          >
+            Full TV Guide ({liveChannels.length})
+          </button>
+        </div>
+
+        <div
+          className={
+            compactScroll ? 'flex gap-4 overflow-x-auto pb-2' : 'grid items-stretch gap-5'
+          }
+          style={
+            compactScroll
+              ? undefined
+              : { gridTemplateColumns: `repeat(${rowCols}, minmax(0, 1fr))` }
+          }
+        >
+          {liveNowRow.map((ch, idx) => (
+            <button
+              key={ch.id}
+              type="button"
+              onFocus={() => setSelectedHeroId(ch.id)}
+              onMouseEnter={() => setSelectedHeroId(ch.id)}
+              onClick={() => onWatchLive(ch)}
+              className={`group flex cursor-pointer flex-col overflow-hidden rounded-2xl bg-surface-container text-left transition-transform duration-150 focus:scale-[1.03] focus:outline-none focus-visible:ring-[3px] focus-visible:ring-primary ${
+                compactScroll ? 'w-[248px] shrink-0' : 'h-full'
+              } ${
+                idx === 0 && ch.id === heroChannel.id
+                  ? 'ring-2 ring-primary'
+                  : 'border border-outline hover:scale-[1.03] hover:border-primary'
+              }`}
+            >
+              <div className="relative aspect-video w-full">
+                <ChannelArtwork channel={ch} showLiveBadge showSourceBadge />
+                {ch.hasEpg && ch.progress > 0 && (
+                  <div className="absolute inset-x-0 bottom-0 z-20 h-1 bg-black/60">
+                    <div
+                      className="h-full bg-primary"
+                      style={{ width: `${ch.progress}%` }}
+                    />
+                  </div>
+                )}
+              </div>
+              <div className="flex flex-col gap-1 p-3.5 sm:p-4">
+                <div className="flex items-center justify-between gap-2 font-label text-xs font-semibold text-primary tabular-nums">
+                  <span>CH {ch.number}</span>
+                  <span>{ch.category}</span>
+                </div>
+                <span className="truncate font-headline text-base font-semibold text-on-surface sm:text-lg">
+                  {ch.name}
+                </span>
+                <span className="truncate font-body text-xs text-on-surface-variant sm:text-sm">
+                  {ch.currentShow}
+                </span>
+              </div>
+            </button>
+          ))}
+        </div>
+      </section>
+
+      {/* 4. 24/7 Movies & Cinema Row */}
+      {movieChannels.length > 0 && (
+        <section aria-labelledby="movies-row-heading" className="flex flex-col gap-4">
+          <h2
+            id="movies-row-heading"
+            className="font-headline text-[22px] font-bold text-on-surface sm:text-[26px]"
+          >
+            24/7 Movies &amp; Cinema
+          </h2>
+          <div
+            className={
+              compactScroll ? 'flex gap-4 overflow-x-auto pb-2' : 'grid items-stretch gap-5'
+            }
+            style={
+              compactScroll
+                ? undefined
+                : { gridTemplateColumns: `repeat(${rowCols}, minmax(0, 1fr))` }
+            }
+          >
+            {movieChannels.map((ch) => (
+              <button
+                key={`mv-${ch.id}`}
+                type="button"
+                onFocus={() => setSelectedHeroId(ch.id)}
+                onMouseEnter={() => setSelectedHeroId(ch.id)}
+                onClick={() => onOpenDetail(ch.id)}
+                className={`group flex cursor-pointer flex-col overflow-hidden rounded-2xl border border-outline bg-surface-container text-left transition-transform duration-150 hover:scale-[1.03] hover:border-primary focus:scale-[1.03] focus:outline-none focus-visible:ring-[3px] focus-visible:ring-primary ${
+                  compactScroll ? 'w-[240px] shrink-0' : 'h-full'
+                }`}
+              >
+                <div className="aspect-video w-full">
+                  <ChannelArtwork channel={ch} showSourceBadge />
+                </div>
+                <div className="flex flex-col gap-1 p-3.5 sm:p-4">
+                  <span className="truncate font-headline text-base font-semibold text-on-surface sm:text-lg">
+                    {ch.name}
+                  </span>
+                  <span className="truncate font-body text-xs text-on-surface-variant sm:text-sm">
+                    {ch.currentShow}
+                  </span>
+                </div>
+              </button>
+            ))}
+          </div>
+        </section>
+      )}
+
+      {/* 5. Live News & Sports Row */}
+      {newsSportsRow.length > 0 && (
+        <section aria-labelledby="news-sports-heading" className="flex flex-col gap-4">
+          <h2
+            id="news-sports-heading"
+            className="font-headline text-[22px] font-bold text-on-surface sm:text-[26px]"
+          >
+            Live News &amp; Sports
+          </h2>
+          <div
+            className={
+              compactScroll ? 'flex gap-4 overflow-x-auto pb-2' : 'grid items-stretch gap-5'
+            }
+            style={
+              compactScroll
+                ? undefined
+                : { gridTemplateColumns: `repeat(${rowCols}, minmax(0, 1fr))` }
+            }
+          >
+            {newsSportsRow.map((ch) => (
+              <button
+                key={`ns-${ch.id}`}
+                type="button"
+                onFocus={() => setSelectedHeroId(ch.id)}
+                onMouseEnter={() => setSelectedHeroId(ch.id)}
+                onClick={() => onWatchLive(ch)}
+                className={`group flex cursor-pointer flex-col overflow-hidden rounded-2xl border border-outline bg-surface-container text-left transition-transform duration-150 hover:scale-[1.03] hover:border-primary focus:scale-[1.03] focus:outline-none focus-visible:ring-[3px] focus-visible:ring-primary ${
+                  compactScroll ? 'w-[240px] shrink-0' : 'h-full'
+                }`}
+              >
+                <div className="aspect-video w-full">
+                  <ChannelArtwork channel={ch} showLiveBadge showSourceBadge />
+                </div>
+                <div className="flex flex-col gap-1 p-3.5 sm:p-4">
+                  <span className="font-label text-xs font-semibold text-primary">
+                    {ch.category} · CH {ch.number}
+                  </span>
+                  <span className="truncate font-headline text-base font-semibold text-on-surface sm:text-lg">
+                    {ch.name}
+                  </span>
+                  <span className="truncate font-body text-xs text-on-surface-variant sm:text-sm">
+                    {ch.currentShow}
+                  </span>
+                </div>
+              </button>
+            ))}
+          </div>
+        </section>
+      )}
+
+      {/* 6. Entertainment, Documentaries & Kids Row */}
+      {entertainmentKidsRow.length > 0 && (
+        <section aria-labelledby="ent-kids-heading" className="flex flex-col gap-4">
+          <h2
+            id="ent-kids-heading"
+            className="font-headline text-[22px] font-bold text-on-surface sm:text-[26px]"
+          >
+            Shows, Documentaries &amp; Family
+          </h2>
+          <div
+            className={
+              compactScroll ? 'flex gap-4 overflow-x-auto pb-2' : 'grid items-stretch gap-5'
+            }
+            style={
+              compactScroll
+                ? undefined
+                : { gridTemplateColumns: `repeat(${rowCols}, minmax(0, 1fr))` }
+            }
+          >
+            {entertainmentKidsRow.map((ch) => (
+              <button
+                key={`ek-${ch.id}`}
+                type="button"
+                onFocus={() => setSelectedHeroId(ch.id)}
+                onMouseEnter={() => setSelectedHeroId(ch.id)}
+                onClick={() => onOpenDetail(ch.id)}
+                className={`group flex cursor-pointer flex-col overflow-hidden rounded-2xl border border-outline bg-surface-container text-left transition-transform duration-150 hover:scale-[1.03] hover:border-primary focus:scale-[1.03] focus:outline-none focus-visible:ring-[3px] focus-visible:ring-primary ${
+                  compactScroll ? 'w-[240px] shrink-0' : 'h-full'
+                }`}
+              >
+                <div className="aspect-video w-full">
+                  <ChannelArtwork channel={ch} showSourceBadge />
+                </div>
+                <div className="flex flex-col gap-1 p-3.5 sm:p-4">
+                  <span className="font-label text-xs font-semibold text-primary">
+                    {ch.category} · CH {ch.number}
+                  </span>
+                  <span className="truncate font-headline text-base font-semibold text-on-surface sm:text-lg">
+                    {ch.name}
+                  </span>
+                  <span className="truncate font-body text-xs text-on-surface-variant sm:text-sm">
+                    {ch.currentShow}
+                  </span>
+                </div>
+              </button>
+            ))}
+          </div>
+        </section>
+      )}
     </div>
   );
 }

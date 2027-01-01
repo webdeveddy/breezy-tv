@@ -2,14 +2,15 @@ import { useEffect, useState } from 'react';
 import { BreezyBrandMark, BreezyWordmark } from './BreezyBrandLogo';
 
 interface SplashScreenProps {
+  ready?: boolean;
   onDismiss: () => void;
 }
 
 /**
- * 10-foot Fire TV cold-start splash screen showcasing the Breezy TV stacked-play-button B mark.
- * Auto-dismisses cleanly after a brief beat and is immediately skippable with any remote key or click.
+ * Ultra-fast Breezy TV launch screen showcasing the stacked-play-button B mark.
+ * Dismisses quickly once channels hydrate (max ~520ms) or immediately on any click/key press.
  */
-export function SplashScreen({ onDismiss }: SplashScreenProps) {
+export function SplashScreen({ ready = false, onDismiss }: SplashScreenProps) {
   const [fading, setFading] = useState(false);
   const [imgFailed, setImgFailed] = useState(false);
 
@@ -18,8 +19,8 @@ export function SplashScreen({ onDismiss }: SplashScreenProps) {
       typeof window !== 'undefined' &&
       window.matchMedia('(prefers-reduced-motion: reduce)').matches;
 
-    const fadeDelay = prefersReduced ? 220 : 950;
-    const closeDelay = prefersReduced ? 320 : 1280;
+    const fadeDelay = prefersReduced ? 120 : ready ? 220 : 380;
+    const closeDelay = prefersReduced ? 200 : ready ? 360 : 540;
 
     const fadeTimer = window.setTimeout(() => setFading(true), fadeDelay);
     const doneTimer = window.setTimeout(() => onDismiss(), closeDelay);
@@ -36,14 +37,14 @@ export function SplashScreen({ onDismiss }: SplashScreenProps) {
       window.clearTimeout(doneTimer);
       window.removeEventListener('keydown', handleSkip);
     };
-  }, [onDismiss]);
+  }, [onDismiss, ready]);
 
   return (
     <div
       role="status"
       aria-label="Launching Breezy TV"
       onClick={onDismiss}
-      className={`fixed inset-0 z-50 flex cursor-pointer flex-col items-center justify-center bg-[#0B0D12] px-6 transition-opacity duration-300 ${
+      className={`fixed inset-0 z-50 flex cursor-pointer flex-col items-center justify-center bg-[#0B0D12] px-6 transition-opacity duration-200 ${
         fading ? 'pointer-events-none opacity-0' : 'opacity-100'
       }`}
     >
@@ -63,7 +64,7 @@ export function SplashScreen({ onDismiss }: SplashScreenProps) {
             alt="Breezy TV"
             referrerPolicy="no-referrer"
             onError={() => setImgFailed(true)}
-            className="h-56 w-56 rounded-3xl object-contain shadow-[0_24px_80px_rgba(0,212,255,0.22)] sm:h-64 sm:w-64"
+            className="h-52 w-52 rounded-3xl object-contain shadow-[0_24px_80px_rgba(0,212,255,0.22)] sm:h-60 sm:w-60"
           />
         ) : (
           <div className="flex flex-col items-center gap-5">
@@ -72,12 +73,12 @@ export function SplashScreen({ onDismiss }: SplashScreenProps) {
           </div>
         )}
 
-        <div className="flex flex-col items-center gap-2.5">
-          <div className="h-1.5 w-48 overflow-hidden rounded-full bg-[#181C26]">
-            <div className="h-full w-2/3 animate-pulse rounded-full bg-gradient-to-r from-[#00D4FF] to-[#00FFB2]" />
+        <div className="flex flex-col items-center gap-2">
+          <div className="h-1.5 w-44 overflow-hidden rounded-full bg-[#181C26]">
+            <div className="h-full w-3/4 animate-pulse rounded-full bg-gradient-to-r from-[#00D4FF] to-[#00FFB2]" />
           </div>
           <span className="font-body text-sm font-medium text-[#A0AAB8]">
-            Loading verified live channels &amp; guide
+            {ready ? 'Live guide ready' : 'Connecting verified live streams'}
           </span>
         </div>
       </div>

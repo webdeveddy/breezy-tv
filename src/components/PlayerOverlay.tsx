@@ -67,7 +67,7 @@ export interface PlayerSession {
   episodeId?: string;
   title: string;
   subtitle: string;
-  image: string;
+  image?: string;
   quality: string;
   sources: StreamSource[];
   isLive?: boolean;
@@ -95,7 +95,6 @@ interface PlayerOverlayProps {
   onClose: () => void;
 }
 
-type SubtitleMode = 'off' | 'en' | 'es';
 type ActiveDrawer = null | 'quality' | 'audio' | 'subtitles' | 'external';
 
 interface QualityOption {
@@ -105,6 +104,11 @@ interface QualityOption {
 
 interface AudioOption {
   trackIndex: number;
+  label: string;
+}
+
+interface SubtitleOption {
+  trackIndex: number; // -1 = Off
   label: string;
 }
 
@@ -124,19 +128,6 @@ const ASPECT_LABELS: Record<AspectMode, string> = {
 };
 
 const ASPECT_ORDER: AspectMode[] = ['auto', 'fit', 'fill', 'zoom', '16:9', 'stretch'];
-
-const SAMPLE_CAPTIONS: Record<Exclude<SubtitleMode, 'off'>, string[]> = {
-  en: [
-    'Orbital telemetry locked. Signal strength holding steady.',
-    'Switching relay to secondary low-latency channel.',
-    'All sectors nominal. Continuing deep-space scan.',
-  ],
-  es: [
-    'Telemetría orbital fijada. Señal estable.',
-    'Cambiando enlace al canal secundario de baja latencia.',
-    'Todos los sectores nominales. Continuando escaneo.',
-  ],
-};
 
 function getNativeBridge(): NativePlayerBridge | undefined {
   if (typeof window === 'undefined') return undefined;
@@ -233,7 +224,11 @@ export function PlayerOverlay({
   ]);
   const [selectedAudio, setSelectedAudio] = useState<number>(0);
 
-  const [subtitleMode, setSubtitleMode] = useState<SubtitleMode>('off');
+  const [subtitleOptions, setSubtitleOptions] = useState<SubtitleOption[]>([
+    { trackIndex: -1, label: 'Off' },
+  ]);
+  const [selectedSubtitle, setSelectedSubtitle] = useState<number>(-1);
+  const [useCorsProxy, setUseCorsProxy] = useState<boolean>(false);
   const [aspectMode, setAspectMode] = useState<AspectMode>(
     settings.autoAspectRatio ? 'auto' : 'fit'
   );
@@ -446,6 +441,7 @@ export function PlayerOverlay({
     }
     retryAttemptRef.current = 0;
     mediaRecoveryCountRef.current = 0;
+    setUseCorsProxy(false);
     setStreamError(null);
     setStatusNote('Switching to backup stream source...');
     setSourceIndex((prev) => (prev + 1) % session.sources.length);
@@ -462,9 +458,12 @@ export function PlayerOverlay({
   // Reset state when switching session (e.g. Next Episode or Live Channel Switch)
   useEffect(() => {
     setSourceIndex(0);
+    setUseCorsProxy(false);
     setReloadNonce(0);
     setStreamError(null);
     setStatusNote(null);
+    setSubtitleOptions([{ trackIndex: -1, label: 'Off' }]);
+    setSelectedSubtitle(-1);
     setUpNextCountdown(null);
     setUpNextDismissed(false);
     setCurrentTime(session.resumeTimeSec ?? 0);
@@ -522,6 +521,7 @@ export function PlayerOverlay({
       if (sourceIndex + 1 < session.sources.length) {
         retryAttemptRef.current = 0;
         mediaRecoveryCountRef.current = 0;
+        setUseCorsProxy(false);
         setStatusNote(`Primary stream interrupted. Switching to ${session.sources[sourceIndex + 1].label}...`);
         setSourceIndex((idx) => idx + 1);
       } else {
@@ -546,6 +546,18 @@ export function PlayerOverlay({
     };
 
     if (currentSource.type === 'hls' && Hls.isSupported()) {
+      const canProxyInWeb =
+        !getNativeBridge()?.enterPiP &&
+        !useCorsProxy &&
+        (currentSource.url.startsWith('https://') || currentSource.url.startsWith('http://')) &&
+        !/^https?:\/\/(localhost|127\.|10\.|192\.168\.|172\.(1[6-9]|2\d|3[0-1])\.|[^/]*\.local)/i.test(
+          currentSource.url
+        );
+
+      const resolvedStreamUrl = useCorsProxy
+        ? `/api/stream/proxy?url=${encodeURIComponent(currentSource.url)}`
+        : currentSource.url;
+
       const hls = new Hls({
         enableWorker: true,
         lowLatencyMode: Boolean(session.isLive),
@@ -558,7 +570,7 @@ export function PlayerOverlay({
         backBufferLength: layout.isLowRam ? 8 : 15,
         maxBufferHole: 0.5,
         manifestLoadingTimeOut: 8000,
-        manifestLoadingMaxRetry: 2,
+        manifestLoadingMaxRetry: canProxyInWeb ? 0 : 2,
         levelLoadingTimeOut: 8000,
         fragLoadingTimeOut: 10000,
         abrBandWidthFactor: adaptiveDecision.abrBandwidthFactor,
@@ -567,7 +579,7 @@ export function PlayerOverlay({
       });
 
       hlsRef.current = hls;
-      hls.loadSource(currentSource.url);
+      hls.loadSource(resolvedStreamUrl);
       hls.attachMedia(video);
 
       hls.on(Hls.Events.MANIFEST_PARSED, (_event, data) => {
@@ -606,6 +618,20 @@ export function PlayerOverlay({
             }))
           );
           setSelectedAudio(Math.max(0, hls.audioTrack));
+        }
+
+        if (hls.subtitleTracks && hls.subtitleTracks.length > 0) {
+          setSubtitleOptions([
+            { trackIndex: -1, label: 'Off' },
+            ...hls.subtitleTracks.map((t, idx) => ({
+              trackIndex: idx,
+              label: t.name || t.lang || `Captions ${idx + 1}`,
+            })),
+          ]);
+          setSelectedSubtitle(hls.subtitleTrack);
+        } else {
+          setSubtitleOptions([{ trackIndex: -1, label: 'Off' }]);
+          setSelectedSubtitle(-1);
         }
 
         seekToResumeIfNeeded();
@@ -648,6 +674,12 @@ export function PlayerOverlay({
       hls.on(Hls.Events.ERROR, (_event, data) => {
         if (cancelled || !data.fatal) return;
         if (data.type === Hls.ErrorTypes.NETWORK_ERROR) {
+          if (canProxyInWeb) {
+            retryAttemptRef.current = 0;
+            setStatusNote('Routing stream via built-in relay...');
+            setUseCorsProxy(true);
+            return;
+          }
           scheduleNetworkRetry(
             hls,
             'We could not reach this video stream. Check your connection or switch to another source.'
@@ -709,6 +741,7 @@ export function PlayerOverlay({
     session.sources,
     session.title,
     sourceIndex,
+    useCorsProxy,
   ]);
 
   // Video element lifecycle listeners & periodic Continue Watching persistence
@@ -957,12 +990,16 @@ export function PlayerOverlay({
     wakeOsd();
   };
 
-  const handleSelectSubtitle = (mode: SubtitleMode) => {
-    setSubtitleMode(mode);
+  const handleSelectSubtitle = (trackIndex: number) => {
+    setSelectedSubtitle(trackIndex);
+    if (hlsRef.current) {
+      hlsRef.current.subtitleTrack = trackIndex;
+      hlsRef.current.subtitleDisplay = trackIndex >= 0;
+    }
     const video = videoRef.current;
     if (video?.textTracks) {
       for (let i = 0; i < video.textTracks.length; i++) {
-        video.textTracks[i].mode = mode === 'off' ? 'disabled' : 'showing';
+        video.textTracks[i].mode = i === trackIndex ? 'showing' : 'disabled';
       }
     }
     setActiveDrawer(null);
@@ -1283,7 +1320,11 @@ export function PlayerOverlay({
         handleRemoteAction('MUTE');
       } else if (e.key === 'c') {
         e.preventDefault();
-        setSubtitleMode((s) => (s === 'off' ? 'en' : 'off'));
+        if (subtitleOptions.length > 1) {
+          handleSelectSubtitle(selectedSubtitle === -1 ? subtitleOptions[1].trackIndex : -1);
+        } else {
+          flashSeekBadge('No captions embedded in this stream');
+        }
       } else if (e.key === 'f') {
         e.preventDefault();
         void handleToggleFullscreenRotate();
@@ -1310,9 +1351,13 @@ export function PlayerOverlay({
         setMuted(false);
         if (videoRef.current) videoRef.current.muted = false;
       } else if (cmd === 'captions_on') {
-        setSubtitleMode('en');
+        if (subtitleOptions.length > 1) {
+          handleSelectSubtitle(subtitleOptions[1].trackIndex);
+        } else {
+          flashSeekBadge('No captions embedded in this stream');
+        }
       } else if (cmd === 'captions_off') {
-        setSubtitleMode('off');
+        handleSelectSubtitle(-1);
       } else if (cmd === 'close') {
         handleExit();
       }
@@ -1358,11 +1403,6 @@ export function PlayerOverlay({
           : 'h-full w-full object-contain';
 
   const effectiveZoom = effectiveAspect === 'zoom' ? Math.max(1.16, pinchZoomScale) : pinchZoomScale;
-
-  const activeCaptionText =
-    subtitleMode === 'off'
-      ? null
-      : SAMPLE_CAPTIONS[subtitleMode][Math.floor(currentTime / 6) % 3];
 
   const controlsPanelContent = (
     <>
@@ -1421,23 +1461,25 @@ export function PlayerOverlay({
               ))}
 
             {activeDrawer === 'subtitles' &&
-              ([
-                { id: 'off', label: 'Off' },
-                { id: 'en', label: 'English CC' },
-                { id: 'es', label: 'Español' },
-              ] as const).map((opt) => (
-                <button
-                  key={opt.id}
-                  type="button"
-                  onClick={() => handleSelectSubtitle(opt.id)}
-                  className={`min-h-[44px] cursor-pointer rounded-full px-4 py-2 font-label text-sm font-semibold focus:outline-none focus-visible:ring-2 focus-visible:ring-primary ${
-                    subtitleMode === opt.id
-                      ? 'bg-primary text-on-primary'
-                      : 'border border-outline bg-surface-container-low text-on-surface hover:border-primary'
-                  }`}
-                >
-                  {opt.label}
-                </button>
+              (subtitleOptions.length > 1 ? (
+                subtitleOptions.map((opt) => (
+                  <button
+                    key={opt.trackIndex}
+                    type="button"
+                    onClick={() => handleSelectSubtitle(opt.trackIndex)}
+                    className={`min-h-[44px] cursor-pointer rounded-full px-4 py-2 font-label text-sm font-semibold focus:outline-none focus-visible:ring-2 focus-visible:ring-primary ${
+                      selectedSubtitle === opt.trackIndex
+                        ? 'bg-primary text-on-primary'
+                        : 'border border-outline bg-surface-container-low text-on-surface hover:border-primary'
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                ))
+              ) : (
+                <span className="font-body text-sm text-on-surface-variant">
+                  No embedded captions reported by this live stream.
+                </span>
               ))}
 
             {activeDrawer === 'external' && (
@@ -1607,13 +1649,13 @@ export function PlayerOverlay({
             type="button"
             onClick={() => setActiveDrawer((d) => (d === 'subtitles' ? null : 'subtitles'))}
             className={`inline-flex h-12 cursor-pointer items-center gap-1.5 rounded-full border px-3.5 font-label text-xs font-semibold transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-primary sm:px-4 sm:text-sm ${
-              subtitleMode !== 'off' || activeDrawer === 'subtitles'
+              selectedSubtitle !== -1 || activeDrawer === 'subtitles'
                 ? 'border-primary bg-primary/15 text-primary'
                 : 'border-outline bg-surface-container/90 text-on-surface'
             }`}
           >
             <Subtitles className="h-4 w-4" aria-hidden="true" />
-            <span>{subtitleMode === 'off' ? 'CC' : subtitleMode.toUpperCase()}</span>
+            <span>{selectedSubtitle === -1 ? 'CC' : 'CC On'}</span>
           </button>
 
           <button
@@ -1758,13 +1800,6 @@ export function PlayerOverlay({
             </div>
           )}
 
-          {activeCaptionText && !streamError && (
-            <div className="pointer-events-none absolute inset-x-0 bottom-3 z-20 flex justify-center px-6">
-              <span className="rounded-xl bg-black/80 px-4 py-1.5 text-center font-body text-base font-medium text-white">
-                {activeCaptionText}
-              </span>
-            </div>
-          )}
         </div>
 
         {/* Physical Hinge Gap */}
@@ -2003,19 +2038,6 @@ export function PlayerOverlay({
               </button>
             </div>
           </div>
-        </div>
-      )}
-
-      {/* Closed Captions / Subtitles Banner */}
-      {activeCaptionText && !streamError && (
-        <div
-          className={`pointer-events-none fixed inset-x-0 z-20 flex justify-center px-6 transition-all duration-200 ${
-            osdVisible && !screenLocked ? 'bottom-52 lg:bottom-56' : 'bottom-12'
-          }`}
-        >
-          <span className="max-w-3xl rounded-xl bg-black/80 px-5 py-2.5 text-center font-body text-lg font-medium text-white shadow-lg lg:text-2xl">
-            {activeCaptionText}
-          </span>
         </div>
       )}
 

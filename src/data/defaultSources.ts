@@ -79,10 +79,10 @@ export const DEFAULT_SOURCES_REGISTRY: DefaultPlaylistSource[] = [
   },
   {
     id: 'samsung-tv-plus',
-    name: 'Samsung TV Plus',
+    name: 'Samsung TV Plus (US)',
     providerGroup: 'FAST Channels',
-    description: 'Broad lineup of Samsung TV Plus live channels in HD.',
-    url: 'https://raw.githubusercontent.com/BuddyChewChew/app-m3u-generator/main/playlists/samsungtvplus_all.m3u',
+    description: 'Verified US Samsung TV Plus lineup in HD with full XMLTV guide matching.',
+    url: 'https://raw.githubusercontent.com/BuddyChewChew/app-m3u-generator/main/playlists/samsungtvplus_us.m3u',
     enabledByDefault: true,
   },
   {
@@ -138,6 +138,28 @@ export const DEFAULT_SOURCES_REGISTRY: DefaultPlaylistSource[] = [
  */
 export const DEFAULT_EPG_FEEDS: DefaultEpgFeed[] = [
   {
+    id: 'epg-pluto-ca',
+    name: 'Pluto TV CA Guide',
+    region: 'FAST · CA',
+    url: 'https://i.mjh.nz/PlutoTV/ca.xml.gz',
+    enabledByDefault: true,
+  },
+  {
+    id: 'epg-plex-ca',
+    name: 'Plex Live CA Guide',
+    region: 'FAST · CA',
+    url: 'https://i.mjh.nz/Plex/ca.xml.gz',
+    backupUrl: 'https://i.mjh.nz/Plex/us.xml.gz',
+    enabledByDefault: true,
+  },
+  {
+    id: 'epg-samsung-us',
+    name: 'Samsung TV Plus US Guide',
+    region: 'FAST · US',
+    url: 'https://i.mjh.nz/SamsungTVPlus/us.xml.gz',
+    enabledByDefault: true,
+  },
+  {
     id: 'epg-ca',
     name: 'Canada XMLTV Guide',
     region: 'CA',
@@ -150,27 +172,6 @@ export const DEFAULT_EPG_FEEDS: DefaultEpgFeed[] = [
     name: 'United States XMLTV Guide',
     region: 'US',
     url: 'https://epgshare01.online/epgshare01/epg_ripper_US2.xml.gz',
-    enabledByDefault: true,
-  },
-  {
-    id: 'epg-pluto-ca',
-    name: 'Pluto TV CA Guide',
-    region: 'FAST · CA',
-    url: 'https://i.mjh.nz/PlutoTV/ca.xml.gz',
-    enabledByDefault: true,
-  },
-  {
-    id: 'epg-plex-us',
-    name: 'Plex Live Guide',
-    region: 'FAST · US',
-    url: 'https://i.mjh.nz/Plex/us.xml.gz',
-    enabledByDefault: true,
-  },
-  {
-    id: 'epg-samsung-us',
-    name: 'Samsung TV Plus Guide',
-    region: 'FAST · US',
-    url: 'https://i.mjh.nz/SamsungTVPlus/us.xml.gz',
     enabledByDefault: true,
   },
 ];

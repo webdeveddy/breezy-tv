@@ -7,11 +7,16 @@ export interface WatchProgressEntry {
   updatedAt: number;
 }
 
+export interface RecentChannelEntry {
+  channelId: string;
+  watchedAt: number;
+}
+
 export type WatchProgressMap = Record<string, WatchProgressEntry>;
 
-const PROGRESS_KEY = 'breezy_tv_watch_progress_v2';
-const HOME_CACHE_KEY = 'breezy_tv_home_feed_cache_v1';
-const CUSTOM_PLAYLIST_KEY = 'breezy_tv_custom_channels_v1';
+const PROGRESS_KEY = 'breezy_tv_watch_progress_v3';
+const RECENT_CHANNELS_KEY = 'breezy_tv_recent_channels_v1';
+const CACHE_DB_NAME = 'breezy_tv_cache_v1';
 
 export const COMPLETION_THRESHOLD_PERCENT = 92;
 
@@ -19,53 +24,14 @@ export function getProgressKey(mediaId: string, episodeId?: string): string {
   return episodeId ? `${mediaId}::${episodeId}` : mediaId;
 }
 
-const SEED_PROGRESS: WatchProgressMap = {
-  'neon-harbor': {
-    mediaId: 'neon-harbor',
-    positionSec: 2120,
-    durationSec: 3120,
-    percent: 68,
-    updatedAt: Date.now() - 1000 * 60 * 15,
-  },
-  'alpine-echo': {
-    mediaId: 'alpine-echo',
-    positionSec: 3376,
-    durationSec: 8040,
-    percent: 42,
-    updatedAt: Date.now() - 1000 * 60 * 45,
-  },
-  'velvet-circuit': {
-    mediaId: 'velvet-circuit',
-    positionSec: 5508,
-    durationSec: 6480,
-    percent: 85,
-    updatedAt: Date.now() - 1000 * 60 * 90,
-  },
-  'deep-trench': {
-    mediaId: 'deep-trench',
-    positionSec: 1656,
-    durationSec: 5520,
-    percent: 30,
-    updatedAt: Date.now() - 1000 * 60 * 120,
-  },
-  'solaris-drift::sd-s1e3': {
-    mediaId: 'solaris-drift',
-    episodeId: 'sd-s1e3',
-    positionSec: 1814,
-    durationSec: 3240,
-    percent: 56,
-    updatedAt: Date.now() - 1000 * 60 * 5,
-  },
-};
-
 export function loadWatchProgress(): WatchProgressMap {
   try {
     const raw = window.localStorage.getItem(PROGRESS_KEY);
-    if (!raw) return SEED_PROGRESS;
+    if (!raw) return {};
     const parsed = JSON.parse(raw) as WatchProgressMap;
-    return parsed && typeof parsed === 'object' ? parsed : SEED_PROGRESS;
+    return parsed && typeof parsed === 'object' ? parsed : {};
   } catch {
-    return SEED_PROGRESS;
+    return {};
   }
 }
 
@@ -75,6 +41,33 @@ export function saveWatchProgressMap(map: WatchProgressMap): void {
   } catch {
     // Ignore storage quota issues on constrained WebViews
   }
+}
+
+export function loadRecentChannels(): RecentChannelEntry[] {
+  try {
+    const raw = window.localStorage.getItem(RECENT_CHANNELS_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw) as RecentChannelEntry[];
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+export function recordRecentChannel(
+  current: RecentChannelEntry[],
+  channelId: string
+): RecentChannelEntry[] {
+  const next: RecentChannelEntry[] = [
+    { channelId, watchedAt: Date.now() },
+    ...current.filter((item) => item.channelId !== channelId),
+  ].slice(0, 12);
+  try {
+    window.localStorage.setItem(RECENT_CHANNELS_KEY, JSON.stringify(next));
+  } catch {
+    // Ignore storage quota issues
+  }
+  return next;
 }
 
 export function updateWatchProgress(
@@ -145,18 +138,13 @@ export function formatTimecode(seconds: number): string {
   return `${mins}:${String(secs).padStart(2, '0')}`;
 }
 
-export function cacheHomeFeedSnapshot(snapshot: { ids: string[]; cachedAt: number }): void {
-  try {
-    window.localStorage.setItem(HOME_CACHE_KEY, JSON.stringify(snapshot));
-  } catch {
-    // Ignore cache errors
-  }
-}
-
 export function clearAppCaches(): void {
   try {
-    window.localStorage.removeItem(HOME_CACHE_KEY);
-    window.localStorage.removeItem(CUSTOM_PLAYLIST_KEY);
+    window.localStorage.removeItem(PROGRESS_KEY);
+    window.localStorage.removeItem(RECENT_CHANNELS_KEY);
+    if (typeof indexedDB !== 'undefined') {
+      indexedDB.deleteDatabase(CACHE_DB_NAME);
+    }
   } catch {
     // Ignore storage errors
   }
