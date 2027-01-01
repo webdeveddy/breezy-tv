@@ -120,6 +120,34 @@ function loadStoredSettings(): SettingsState {
   }
 }
 
+function findLogicalDefaultTarget(
+  container: ParentNode | null,
+  allowInputFocus = true
+): HTMLElement | null {
+  if (!container) return null;
+  const preferredNodes = container.querySelectorAll<HTMLElement>(
+    '[data-default-focus="true"]:not([disabled])'
+  );
+  for (let i = 0; i < preferredNodes.length; i++) {
+    const el = preferredNodes[i];
+    if (!allowInputFocus && el.tagName === 'INPUT') continue;
+    const rect = el.getBoundingClientRect();
+    if (rect.width > 0 && rect.height > 0) return el;
+  }
+
+  const fallbackNodes = container.querySelectorAll<HTMLElement>(
+    allowInputFocus
+      ? 'button:not([disabled]), input:not([disabled]), a[href]'
+      : 'button:not([disabled]), a[href]'
+  );
+  for (let i = 0; i < fallbackNodes.length; i++) {
+    const el = fallbackNodes[i];
+    const rect = el.getBoundingClientRect();
+    if (rect.width > 0 && rect.height > 0) return el;
+  }
+  return null;
+}
+
 function moveSpatialFocus(direction: 'ArrowUp' | 'ArrowDown' | 'ArrowLeft' | 'ArrowRight') {
   const nodes = document.querySelectorAll<HTMLElement>(
     'button:not([disabled]), input:not([disabled]), a[href]'
@@ -143,10 +171,12 @@ function moveSpatialFocus(direction: 'ArrowUp' | 'ArrowDown' | 'ArrowLeft' | 'Ar
   const active = document.activeElement as HTMLElement | null;
   const activeItem = active ? items.find((item) => item.el === active) : undefined;
   if (!activeItem) {
+    const mainLogical = findLogicalDefaultTarget(document.querySelector('main'), !isTv);
     const preferred =
-      items.find((item) => item.inRail && item.el.getAttribute('aria-current') === 'page') ??
-      items[0];
-    preferred.el.focus({ preventScroll: isTv });
+      mainLogical ??
+      items.find((item) => item.inRail && item.el.getAttribute('aria-current') === 'page')?.el ??
+      items[0].el;
+    preferred.focus({ preventScroll: isTv });
     return;
   }
 
@@ -164,6 +194,19 @@ function moveSpatialFocus(direction: 'ArrowUp' | 'ArrowDown' | 'ArrowLeft' | 'Ar
         nextEl.scrollIntoView({ behavior: scrollBehavior, block: 'nearest', inline: 'nearest' });
       }
       return;
+    }
+  }
+
+  // Pressing Right from the Navigation Rail lands directly on the screen's logical primary button if visible
+  if (activeItem.inRail && direction === 'ArrowRight' && mainItems.length > 0) {
+    const mainDefault = findLogicalDefaultTarget(document.querySelector('main'), !isTv);
+    if (mainDefault) {
+      const r = mainDefault.getBoundingClientRect();
+      if (r.top >= -40 && r.bottom <= window.innerHeight + 120) {
+        mainDefault.focus({ preventScroll: true });
+        mainDefault.scrollIntoView({ behavior: scrollBehavior, block: 'nearest', inline: 'nearest' });
+        return;
+      }
     }
   }
 
@@ -269,8 +312,10 @@ export default function App() {
 
   const toastTimerRef = useRef<number | null>(null);
   const restoreFocusRef = useRef<HTMLElement | null>(null);
+  const skipNextRouteFocusRef = useRef<boolean>(false);
   const lastDpadMoveRef = useRef<number>(0);
   const wasStreamingRef = useRef<boolean>(false);
+  const mainRef = useRef<HTMLElement | null>(null);
 
   const showToast = useCallback((message: string) => {
     setToast(message);
@@ -450,12 +495,118 @@ export default function App() {
     [route]
   );
 
+  const focusMainLogicalDefault = useCallback(() => {
+    const main = mainRef.current ?? document.querySelector('main');
+    if (!main) return false;
+    const allowInput = !layout.isTvMode && !layout.isTouchDevice;
+    const target = findLogicalDefaultTarget(main, allowInput);
+    if (target) {
+      target.focus({ preventScroll: layout.isTvMode });
+      return true;
+    }
+    return false;
+  }, [layout.isTouchDevice, layout.isTvMode]);
+
+  const prevNavFocusKeyRef = useRef<string>('');
+
+  // Automatically place focus on the most logical primary button whenever navigating to a new screen or menu
+  useEffect(() => {
+    if (showSplash || playerSession || voiceModalOpen || pendingCellularSession) return;
+    if (!layout.isTvMode && layout.isTouchDevice) return;
+
+    const navKey = `${route}:${route === 'settings' ? settingsTab : ''}`;
+    if (prevNavFocusKeyRef.current === navKey) return;
+    prevNavFocusKeyRef.current = navKey;
+
+    if (skipNextRouteFocusRef.current) {
+      skipNextRouteFocusRef.current = false;
+      return;
+    }
+
+    const main = mainRef.current ?? document.querySelector('main');
+    if (!main) return;
+
+    let done = false;
+    let observer: MutationObserver | null = null;
+    let timeoutId: number | null = null;
+
+    const tryFocus = () => {
+      if (done) return;
+      const allowInput = !layout.isTvMode && !layout.isTouchDevice;
+      // Wait for explicit [data-default-focus="true"] while lazy chunk/skeleton is mounting
+      const preferred = main.querySelector<HTMLElement>(
+        '[data-default-focus="true"]:not([disabled])'
+      );
+      if (preferred && (allowInput || preferred.tagName !== 'INPUT')) {
+        const rect = preferred.getBoundingClientRect();
+        if (rect.width > 0 && rect.height > 0) {
+          done = true;
+          preferred.focus({ preventScroll: layout.isTvMode });
+          observer?.disconnect();
+          if (timeoutId) window.clearTimeout(timeoutId);
+        }
+      }
+    };
+
+    const rafId = requestAnimationFrame(tryFocus);
+
+    observer = new MutationObserver(() => {
+      tryFocus();
+    });
+    observer.observe(main, { childList: true, subtree: true });
+
+    timeoutId = window.setTimeout(() => {
+      if (!done) {
+        done = true;
+        observer?.disconnect();
+        focusMainLogicalDefault();
+      }
+    }, 650);
+
+    return () => {
+      done = true;
+      cancelAnimationFrame(rafId);
+      observer?.disconnect();
+      if (timeoutId) window.clearTimeout(timeoutId);
+    };
+  }, [
+    focusMainLogicalDefault,
+    layout.isTouchDevice,
+    layout.isTvMode,
+    pendingCellularSession,
+    playerSession,
+    route,
+    settingsTab,
+    showSplash,
+    voiceModalOpen,
+  ]);
+
+  // Auto-focus primary CTA when Mobile Data warning dialog opens
+  useEffect(() => {
+    if (!pendingCellularSession) return;
+    requestAnimationFrame(() => {
+      const btn = document.querySelector<HTMLElement>(
+        '[data-cellular-modal="true"] [data-default-focus="true"]'
+      );
+      btn?.focus({ preventScroll: true });
+    });
+  }, [pendingCellularSession]);
+
   const handleBackFromDetail = useCallback(() => {
+    skipNextRouteFocusRef.current = true;
     setRoute(previousRoute);
     requestAnimationFrame(() => {
-      restoreFocusRef.current?.focus();
+      const el = restoreFocusRef.current;
+      if (el && document.contains(el)) {
+        const rect = el.getBoundingClientRect();
+        if (rect.width > 0 && rect.height > 0) {
+          el.focus({ preventScroll: layout.isTvMode });
+          return;
+        }
+      }
+      focusMainLogicalDefault();
     });
-  }, [previousRoute]);
+  }, [focusMainLogicalDefault, layout.isTvMode, previousRoute]);
 
   const handleToggleFavorite = useCallback(
     (id: string, label: string) => {
@@ -644,6 +795,27 @@ export default function App() {
     [runSourcesAndEpgSync, showToast]
   );
 
+  const handleDisableOfflineSources = useCallback(
+    (offlineIds: string[]) => {
+      if (offlineIds.length === 0) return;
+      const offlineSet = new Set(offlineIds);
+      setSourceConfig((prev) => {
+        const next: SourceRegistryConfig = {
+          ...prev,
+          enabledDefaultSourceIds: prev.enabledDefaultSourceIds.filter((id) => !offlineSet.has(id)),
+          enabledEpgFeedIds: prev.enabledEpgFeedIds.filter((id) => !offlineSet.has(id)),
+          customSources: prev.customSources.map((s) =>
+            offlineSet.has(s.id) ? { ...s, enabled: false } : s
+          ),
+        };
+        void runSourcesAndEpgSync(next, { bypassCache: false });
+        return next;
+      });
+      showToast(`Disabled ${offlineIds.length} offline server${offlineIds.length === 1 ? '' : 's'}`);
+    },
+    [runSourcesAndEpgSync, showToast]
+  );
+
   const handleToggleShowDead = useCallback(() => {
     setSourceConfig((prev) => ({ ...prev, showFlaggedDead: !prev.showFlaggedDead }));
   }, []);
@@ -661,9 +833,17 @@ export default function App() {
   const handleClosePlayer = useCallback(() => {
     setPlayerSession(null);
     requestAnimationFrame(() => {
-      restoreFocusRef.current?.focus();
+      const el = restoreFocusRef.current;
+      if (el && document.contains(el)) {
+        const rect = el.getBoundingClientRect();
+        if (rect.width > 0 && rect.height > 0) {
+          el.focus({ preventScroll: layout.isTvMode });
+          return;
+        }
+      }
+      focusMainLogicalDefault();
     });
-  }, []);
+  }, [focusMainLogicalDefault, layout.isTvMode]);
 
   const handleToggleSetting = useCallback((key: BooleanSettingKey) => {
     setSettings((prev) => ({ ...prev, [key]: !prev[key] }));
@@ -930,11 +1110,11 @@ export default function App() {
           return;
         }
         const target = document.activeElement as HTMLElement | null;
-        const railFirstBtn = document.querySelector<HTMLElement>(
-          '[data-tv-zone="rail"] nav button'
-        );
-        if (railFirstBtn && !target?.closest('[data-tv-zone="rail"]')) {
-          railFirstBtn.focus();
+        const activeRailBtn =
+          document.querySelector<HTMLElement>('[data-tv-zone="rail"] [aria-current="page"]') ??
+          document.querySelector<HTMLElement>('[data-tv-zone="rail"] nav button');
+        if (activeRailBtn && !target?.closest('[data-tv-zone="rail"]')) {
+          activeRailBtn.focus({ preventScroll: layout.isTvMode });
         } else if (route !== 'home') {
           handleNavigate('home');
         }
@@ -1010,10 +1190,12 @@ export default function App() {
             setShowSplash(false);
             if (layout.isTvMode) {
               requestAnimationFrame(() => {
-                const activeNav = document.querySelector<HTMLElement>(
-                  '[data-tv-zone="rail"] [aria-current="page"]'
-                );
-                activeNav?.focus();
+                if (!focusMainLogicalDefault()) {
+                  const activeNav = document.querySelector<HTMLElement>(
+                    '[data-tv-zone="rail"] [aria-current="page"]'
+                  );
+                  activeNav?.focus({ preventScroll: true });
+                }
               });
             }
           }}
@@ -1044,7 +1226,7 @@ export default function App() {
           onNavigate={handleNavigate}
         />
 
-        <main className="flex min-w-0 flex-1 flex-col">
+        <main ref={mainRef} className="flex min-w-0 flex-1 flex-col">
           <ErrorBoundary onReset={() => handleNavigate('home')}>
             <Suspense fallback={<ScreenSkeleton />}>
               {route === 'home' && (
@@ -1167,6 +1349,7 @@ export default function App() {
                   onUpdateCustomSource={handleUpdateCustomSource}
                   onToggleCustomSource={handleToggleCustomSource}
                   onRemoveCustomSource={handleRemoveCustomSource}
+                  onDisableOfflineSources={handleDisableOfflineSources}
                   onToggleShowDead={handleToggleShowDead}
                   onResetDeadStreams={handleResetDeadStreams}
                   onRefreshAllSources={handleRefreshAllSources}
@@ -1192,6 +1375,7 @@ export default function App() {
           role="dialog"
           aria-modal="true"
           aria-labelledby="cellular-warn-title"
+          data-cellular-modal="true"
           className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-5 backdrop-blur-md"
         >
           <div className="flex w-full max-w-md flex-col gap-4 rounded-2xl border border-primary/50 bg-surface-container p-6 shadow-2xl">
@@ -1212,6 +1396,7 @@ export default function App() {
             <div className="flex flex-col gap-2.5 pt-1">
               <button
                 type="button"
+                data-default-focus="true"
                 onClick={() => {
                   const s = pendingCellularSession;
                   setPendingCellularSession(null);

@@ -130,6 +130,7 @@ export function HomeView({
             </p>
             <button
               type="button"
+              data-default-focus="true"
               onClick={onOpenSourcesSettings}
               className="inline-flex min-h-[48px] cursor-pointer items-center gap-2 rounded-full bg-primary px-7 py-3 font-body text-base font-semibold text-on-primary shadow-xl focus:outline-none focus-visible:ring-4 focus-visible:ring-primary/50"
             >
@@ -239,6 +240,7 @@ export function HomeView({
             <div className="flex flex-wrap items-center gap-2.5">
               <button
                 type="button"
+                data-default-focus="true"
                 onClick={() => onWatchLive(heroChannel)}
                 className={`inline-flex cursor-pointer items-center justify-center gap-2 rounded-full bg-primary font-body font-semibold text-on-primary shadow-xl transition-transform duration-150 hover:scale-[1.03] focus:scale-[1.03] focus:outline-none focus-visible:ring-4 focus-visible:ring-primary/50 whitespace-nowrap ${
                   isTv

@@ -1,5 +1,9 @@
 import type { ChannelCategory } from '../data/defaultSources';
 import type { LiveChannel, StreamSource } from '../data/catalog';
+import {
+  normalizeChannelCategory,
+  type MainCategory,
+} from './categoryNormalizer';
 
 export interface ParsedM3uEntry {
   tvgId: string;
@@ -215,6 +219,8 @@ export function buildDeduplicatedChannels(
       sources: StreamSource[];
       seenUrls: Set<string>;
       category: ChannelCategory;
+      mainCategory: MainCategory;
+      subCategory: string;
     }
   >();
 
@@ -245,16 +251,20 @@ export function buildDeduplicatedChannels(
         existing.entry.groupTitle = entry.groupTitle;
       }
     } else {
-      const category = mapGroupToCategory(
-        entry.groupTitle,
-        entry.name,
-        entry.defaultCategory
-      );
+      const normalized = normalizeChannelCategory({
+        groupTitle: entry.groupTitle,
+        channelName: entry.name,
+        sourceName: entry.sourceName,
+        sourceId: entry.sourceId,
+        defaultCategory: entry.defaultCategory,
+      });
       byKey.set(key, {
         entry,
         sources: [sourceItem],
         seenUrls: new Set([entry.streamUrl]),
-        category,
+        category: normalized.legacyCategory,
+        mainCategory: normalized.mainCategory,
+        subCategory: normalized.subCategory,
       });
     }
   }
@@ -291,6 +301,8 @@ export function buildDeduplicatedChannels(
       name: item.entry.name,
       groupTitle: item.entry.groupTitle || undefined,
       category: item.category,
+      mainCategory: item.mainCategory,
+      subCategory: item.subCategory,
       logo: validLogo,
       sourceId: item.entry.sourceId,
       sourceName: item.entry.sourceName,

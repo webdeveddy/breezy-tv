@@ -1,3 +1,5 @@
+import type { MainCategory } from '../services/categoryNormalizer';
+
 export type NavRoute =
   | 'home'
   | 'live'
@@ -38,6 +40,8 @@ export interface LiveChannel {
     | 'Movies'
     | 'Documentaries'
     | 'Entertainment';
+  mainCategory: MainCategory;
+  subCategory: string;
   logo?: string;
   sourceId?: string;
   sourceName?: string;

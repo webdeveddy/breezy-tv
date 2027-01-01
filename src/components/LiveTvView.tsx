@@ -1,6 +1,11 @@
 import { memo, startTransition, useMemo, useState } from 'react';
-import { Bell, BellRing, Play, Radio, RefreshCw, SlidersHorizontal } from 'lucide-react';
+import { Bell, BellRing, Layers, Play, Radio, RefreshCw, SlidersHorizontal, Sparkles } from 'lucide-react';
 import type { LiveChannel } from '../data/catalog';
+import {
+  MAIN_CATEGORIES,
+  SUB_CATEGORIES_BY_MAIN,
+  type MainCategory,
+} from '../services/categoryNormalizer';
 import { isLogoFailed, markLogoFailed } from '../services/m3uParser';
 import type { AdaptiveLayoutState } from '../services/windowClassEngine';
 import { ChannelArtwork } from './ChannelArtwork';
@@ -17,15 +22,12 @@ interface LiveTvViewProps {
   onRefreshSources: () => void;
 }
 
-const CATEGORIES = [
+type CategoryFilterMode = 'smart' | 'raw';
+
+const SMART_MAIN_TABS: readonly ('All Channels' | MainCategory)[] = [
   'All Channels',
-  'News',
-  'Sports',
-  'Kids',
-  'Movies',
-  'Documentaries',
-  'Entertainment',
-] as const;
+  ...MAIN_CATEGORIES,
+];
 
 const ChannelBadge = memo(function ChannelBadge({ channel }: { channel: LiveChannel }) {
   const [imgFailed, setImgFailed] = useState(isLogoFailed(channel.logo));
@@ -68,8 +70,12 @@ export function LiveTvView({
   onRefreshSources,
 }: LiveTvViewProps) {
   const pageSize = layout.isLowRam ? 14 : layout.isTvMode ? 18 : 24;
-  const [activeCategory, setActiveCategory] =
-    useState<(typeof CATEGORIES)[number]>('All Channels');
+  const [filterMode, setFilterMode] = useState<CategoryFilterMode>('smart');
+  const [activeMainCategory, setActiveMainCategory] = useState<'All Channels' | MainCategory>(
+    'All Channels'
+  );
+  const [activeSubCategory, setActiveSubCategory] = useState<string>('All');
+  const [activeRawGroup, setActiveRawGroup] = useState<string>('All Groups');
   const [selectedChannelId, setSelectedChannelId] = useState<string>(
     initialChannelId ?? channels[0]?.id ?? ''
   );
@@ -83,10 +89,68 @@ export function LiveTvView({
   } | null>(null);
   const [remindedIds, setRemindedIds] = useState<string[]>([]);
 
+  // Count per Main Category for smart badges
+  const mainCategoryCounts = useMemo(() => {
+    const counts = new Map<string, number>();
+    counts.set('All Channels', channels.length);
+    for (const ch of channels) {
+      counts.set(ch.mainCategory, (counts.get(ch.mainCategory) ?? 0) + 1);
+    }
+    return counts;
+  }, [channels]);
+
+  // Channels within active Smart Main Category
+  const mainFilteredChannels = useMemo(() => {
+    if (activeMainCategory === 'All Channels') return channels;
+    return channels.filter((c) => c.mainCategory === activeMainCategory);
+  }, [activeMainCategory, channels]);
+
+  // Non-empty Sub-Category pills for the selected Main Category (auto-hides empty sub-categories)
+  const availableSubCategories = useMemo(() => {
+    if (filterMode !== 'smart' || activeMainCategory === 'All Channels') return [];
+    const counts = new Map<string, number>();
+    for (const ch of mainFilteredChannels) {
+      counts.set(ch.subCategory, (counts.get(ch.subCategory) ?? 0) + 1);
+    }
+    const ordered = SUB_CATEGORIES_BY_MAIN[activeMainCategory];
+    const nonEmpty: { label: string; count: number }[] = [];
+    for (const sub of ordered) {
+      const count = counts.get(sub) ?? 0;
+      if (count > 0) nonEmpty.push({ label: sub, count });
+    }
+    // Include any extra sub-categories that exist on channels
+    for (const [sub, count] of counts.entries()) {
+      if (count > 0 && !nonEmpty.some((item) => item.label === sub)) {
+        nonEmpty.push({ label: sub, count });
+      }
+    }
+    return nonEmpty;
+  }, [activeMainCategory, filterMode, mainFilteredChannels]);
+
+  // Raw server groups (derived directly from raw M3U group-title / sourceName, hiding empties)
+  const rawServerGroups = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const ch of channels) {
+      const raw = ch.groupTitle?.trim() || ch.sourceName?.trim() || 'Ungrouped';
+      counts.set(raw, (counts.get(raw) ?? 0) + 1);
+    }
+    return Array.from(counts.entries())
+      .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+      .slice(0, 60)
+      .map(([label, count]) => ({ label, count }));
+  }, [channels]);
+
   const visibleChannels = useMemo(() => {
-    if (activeCategory === 'All Channels') return channels;
-    return channels.filter((c) => c.category === activeCategory);
-  }, [activeCategory, channels]);
+    if (filterMode === 'raw') {
+      if (activeRawGroup === 'All Groups') return channels;
+      return channels.filter(
+        (c) => (c.groupTitle?.trim() || c.sourceName?.trim() || 'Ungrouped') === activeRawGroup
+      );
+    }
+    if (activeMainCategory === 'All Channels') return channels;
+    if (activeSubCategory === 'All') return mainFilteredChannels;
+    return mainFilteredChannels.filter((c) => c.subCategory === activeSubCategory);
+  }, [activeMainCategory, activeRawGroup, activeSubCategory, channels, filterMode, mainFilteredChannels]);
 
   const renderedChannels = useMemo(
     () => visibleChannels.slice(0, visibleLimit),
@@ -137,11 +201,12 @@ export function LiveTvView({
         <p className="max-w-md font-body text-base text-on-surface-variant">
           {isSyncingPlaylists
             ? 'Fetching verified FTA and FAST channel playlists right now.'
-            : 'Enable built-in playlists or add a custom M3U, Xtream Codes, or HDHomeRun feed in Sources.'}
+            : 'Enable built-in playlists or add a custom M3U, Xtream Codes, Stalker/MAG, or HDHomeRun feed in Sources.'}
         </p>
         {!isSyncingPlaylists && (
           <button
             type="button"
+            data-default-focus="true"
             onClick={onOpenSourcesSettings}
             className="min-h-[48px] cursor-pointer rounded-full bg-primary px-7 py-3 font-body text-lg font-semibold text-on-primary shadow-xl focus:outline-none focus-visible:ring-4 focus-visible:ring-primary/50"
           >
@@ -157,69 +222,225 @@ export function LiveTvView({
   const isCompactPhone = !layout.isTvMode && !layout.useSplitLiveGuide;
 
   const categoryFilterBar = (
-    <section
-      aria-label="Channel Categories"
-      className="flex flex-wrap items-center justify-between gap-3"
-    >
-      <div
-        className="flex flex-wrap items-center gap-2"
-        role="tablist"
-        aria-label="Filter Live Channels"
-      >
-        {CATEGORIES.map((category) => {
-          const active = activeCategory === category;
-          return (
-            <button
-              key={category}
-              type="button"
-              role="tab"
-              aria-selected={active}
-              onClick={() => {
-                setActiveCategory(category);
-                setVisibleLimit(pageSize);
-              }}
-              className={`min-h-[44px] cursor-pointer rounded-full px-4 py-2 font-label text-sm font-semibold transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-primary whitespace-nowrap sm:text-base ${
-                active
-                  ? 'bg-primary text-on-primary'
-                  : 'border border-outline bg-surface-container text-on-surface-variant hover:text-on-surface'
-              }`}
-            >
-              {category}
-            </button>
-          );
-        })}
+    <section aria-label="Channel Categories" className="flex flex-col gap-3">
+      {/* Mode Toggle Row: Smart Categories vs Raw Server Groups + Actions */}
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div
+          role="group"
+          aria-label="Category Grouping Mode"
+          className="inline-flex items-center rounded-full border border-outline bg-surface-container p-1"
+        >
+          <button
+            type="button"
+            aria-pressed={filterMode === 'smart'}
+            onClick={() => {
+              setFilterMode('smart');
+              setVisibleLimit(pageSize);
+            }}
+            className={`inline-flex min-h-[38px] cursor-pointer items-center gap-1.5 rounded-full px-4 py-1.5 font-label text-xs font-semibold transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-primary sm:text-sm whitespace-nowrap ${
+              filterMode === 'smart'
+                ? 'bg-primary text-on-primary shadow-sm'
+                : 'text-on-surface-variant hover:text-on-surface'
+            }`}
+          >
+            <Sparkles className="h-3.5 w-3.5" aria-hidden="true" />
+            <span>Smart Categories</span>
+          </button>
+          <button
+            type="button"
+            aria-pressed={filterMode === 'raw'}
+            onClick={() => {
+              setFilterMode('raw');
+              setVisibleLimit(pageSize);
+            }}
+            className={`inline-flex min-h-[38px] cursor-pointer items-center gap-1.5 rounded-full px-4 py-1.5 font-label text-xs font-semibold transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-primary sm:text-sm whitespace-nowrap ${
+              filterMode === 'raw'
+                ? 'bg-primary text-on-primary shadow-sm'
+                : 'text-on-surface-variant hover:text-on-surface'
+            }`}
+          >
+            <Layers className="h-3.5 w-3.5" aria-hidden="true" />
+            <span>Raw Server Groups</span>
+          </button>
+        </div>
+
+        <div className="flex items-center gap-2.5">
+          <span className="font-body text-xs font-medium text-on-surface-variant tabular-nums sm:text-sm">
+            {isSyncingPlaylists
+              ? 'Loading verified playlists...'
+              : isSyncingEpg
+                ? `${visibleChannels.length} channels · Updating guide...`
+                : `${visibleChannels.length} channels · ${epgMatchedCount} EPG synced`}
+          </span>
+          <button
+            type="button"
+            onClick={onOpenSourcesSettings}
+            aria-label="Manage live sources"
+            className="inline-flex h-11 min-w-[44px] cursor-pointer items-center justify-center gap-1.5 rounded-full border border-outline bg-surface-container px-3.5 font-label text-xs font-semibold text-on-surface hover:border-primary focus:outline-none focus-visible:ring-2 focus-visible:ring-primary sm:text-sm"
+          >
+            <SlidersHorizontal className="h-4 w-4 text-primary" aria-hidden="true" />
+            <span className="hidden sm:inline">Sources</span>
+          </button>
+          <button
+            type="button"
+            onClick={onRefreshSources}
+            disabled={isSyncingPlaylists || isSyncingEpg}
+            aria-label="Refresh playlists and TV guide"
+            className="inline-flex h-11 w-11 cursor-pointer items-center justify-center rounded-full border border-outline bg-surface-container text-on-surface hover:border-primary focus:outline-none focus-visible:ring-2 focus-visible:ring-primary disabled:opacity-50"
+          >
+            <RefreshCw
+              className={`h-4 w-4 ${isSyncingPlaylists || isSyncingEpg ? 'animate-spin text-primary' : ''}`}
+              aria-hidden="true"
+            />
+          </button>
+        </div>
       </div>
 
-      <div className="flex items-center gap-2.5">
-        <span className="font-body text-xs font-medium text-on-surface-variant tabular-nums sm:text-sm">
-          {isSyncingPlaylists
-            ? 'Loading verified playlists...'
-            : isSyncingEpg
-              ? `${visibleChannels.length} channels · Updating guide...`
-              : `${visibleChannels.length} channels · ${epgMatchedCount} EPG synced`}
-        </span>
-        <button
-          type="button"
-          onClick={onOpenSourcesSettings}
-          aria-label="Manage live sources"
-          className="inline-flex h-11 min-w-[44px] cursor-pointer items-center justify-center gap-1.5 rounded-full border border-outline bg-surface-container px-3.5 font-label text-xs font-semibold text-on-surface hover:border-primary focus:outline-none focus-visible:ring-2 focus-visible:ring-primary sm:text-sm"
+      {/* Tier 1: 10 Main Smart Categories OR Raw Server Groups */}
+      {filterMode === 'smart' ? (
+        <>
+          <div
+            className="flex items-center gap-2 overflow-x-auto pb-1"
+            role="tablist"
+            aria-label="Main Smart Categories"
+          >
+            {SMART_MAIN_TABS.map((category) => {
+              const active = activeMainCategory === category;
+              const count = mainCategoryCounts.get(category) ?? 0;
+              return (
+                <button
+                  key={category}
+                  type="button"
+                  role="tab"
+                  aria-selected={active}
+                  onClick={() => {
+                    setActiveMainCategory(category);
+                    setActiveSubCategory('All');
+                    setVisibleLimit(pageSize);
+                  }}
+                  className={`inline-flex min-h-[44px] shrink-0 cursor-pointer items-center gap-1.5 rounded-full px-4 py-2 font-label text-sm font-semibold transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-primary whitespace-nowrap sm:text-base ${
+                    active
+                      ? 'bg-primary text-on-primary'
+                      : count === 0
+                        ? 'border border-outline/60 bg-surface-container/60 text-on-surface-variant/60 hover:text-on-surface'
+                        : 'border border-outline bg-surface-container text-on-surface-variant hover:text-on-surface'
+                  }`}
+                >
+                  <span>{category}</span>
+                  <span
+                    className={`text-xs tabular-nums ${
+                      active ? 'text-on-primary/80' : 'text-on-surface-variant/75'
+                    }`}
+                  >
+                    {count}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+
+          {/* Tier 2: Horizontal Sub-Category Filter Pills (Auto-Hides Empty Sub-Categories) */}
+          {availableSubCategories.length > 0 && (
+            <div
+              className="flex items-center gap-2 overflow-x-auto pb-1"
+              role="tablist"
+              aria-label={`${activeMainCategory} Sub-Categories`}
+            >
+              <button
+                type="button"
+                role="tab"
+                aria-selected={activeSubCategory === 'All'}
+                onClick={() => {
+                  setActiveSubCategory('All');
+                  setVisibleLimit(pageSize);
+                }}
+                className={`min-h-[38px] shrink-0 cursor-pointer rounded-full px-3.5 py-1.5 font-label text-xs font-semibold transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-primary whitespace-nowrap sm:text-sm ${
+                  activeSubCategory === 'All'
+                    ? 'border border-primary bg-primary/20 text-primary'
+                    : 'border border-outline/80 bg-surface-container-low text-on-surface-variant hover:border-primary/60 hover:text-on-surface'
+                }`}
+              >
+                All {activeMainCategory}
+              </button>
+              {availableSubCategories.map((sub) => {
+                const active = activeSubCategory === sub.label;
+                return (
+                  <button
+                    key={sub.label}
+                    type="button"
+                    role="tab"
+                    aria-selected={active}
+                    onClick={() => {
+                      setActiveSubCategory(sub.label);
+                      setVisibleLimit(pageSize);
+                    }}
+                    className={`inline-flex min-h-[38px] shrink-0 cursor-pointer items-center gap-1.5 rounded-full px-3.5 py-1.5 font-label text-xs font-semibold transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-primary whitespace-nowrap sm:text-sm ${
+                      active
+                        ? 'border border-primary bg-primary/20 text-primary'
+                        : 'border border-outline/80 bg-surface-container-low text-on-surface-variant hover:border-primary/60 hover:text-on-surface'
+                    }`}
+                  >
+                    <span>{sub.label}</span>
+                    <span className="text-[11px] opacity-75 tabular-nums">{sub.count}</span>
+                  </button>
+                );
+              })}
+            </div>
+          )}
+        </>
+      ) : (
+        <div
+          className="flex items-center gap-2 overflow-x-auto pb-1"
+          role="tablist"
+          aria-label="Raw Server Groups"
         >
-          <SlidersHorizontal className="h-4 w-4 text-primary" aria-hidden="true" />
-          <span className="hidden sm:inline">Sources</span>
-        </button>
-        <button
-          type="button"
-          onClick={onRefreshSources}
-          disabled={isSyncingPlaylists || isSyncingEpg}
-          aria-label="Refresh playlists and TV guide"
-          className="inline-flex h-11 w-11 cursor-pointer items-center justify-center rounded-full border border-outline bg-surface-container text-on-surface hover:border-primary focus:outline-none focus-visible:ring-2 focus-visible:ring-primary disabled:opacity-50"
-        >
-          <RefreshCw
-            className={`h-4 w-4 ${isSyncingPlaylists || isSyncingEpg ? 'animate-spin text-primary' : ''}`}
-            aria-hidden="true"
-          />
-        </button>
-      </div>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeRawGroup === 'All Groups'}
+            onClick={() => {
+              setActiveRawGroup('All Groups');
+              setVisibleLimit(pageSize);
+            }}
+            className={`min-h-[44px] shrink-0 cursor-pointer rounded-full px-4 py-2 font-label text-sm font-semibold transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-primary whitespace-nowrap ${
+              activeRawGroup === 'All Groups'
+                ? 'bg-primary text-on-primary'
+                : 'border border-outline bg-surface-container text-on-surface-variant hover:text-on-surface'
+            }`}
+          >
+            All Groups ({channels.length})
+          </button>
+          {rawServerGroups.map((grp) => {
+            const active = activeRawGroup === grp.label;
+            return (
+              <button
+                key={grp.label}
+                type="button"
+                role="tab"
+                aria-selected={active}
+                onClick={() => {
+                  setActiveRawGroup(grp.label);
+                  setVisibleLimit(pageSize);
+                }}
+                className={`inline-flex min-h-[44px] shrink-0 cursor-pointer items-center gap-1.5 rounded-full px-4 py-2 font-label text-sm font-semibold transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-primary whitespace-nowrap ${
+                  active
+                    ? 'bg-primary text-on-primary'
+                    : 'border border-outline bg-surface-container text-on-surface-variant hover:text-on-surface'
+                }`}
+              >
+                <span>{grp.label}</span>
+                <span
+                  className={`text-xs tabular-nums ${
+                    active ? 'text-on-primary/80' : 'text-on-surface-variant/75'
+                  }`}
+                >
+                  {grp.count}
+                </span>
+              </button>
+            );
+          })}
+        </div>
+      )}
     </section>
   );
 
@@ -235,6 +456,24 @@ export function LiveTvView({
             aria-label="Channel List and EPG"
             className="col-span-7 flex flex-col gap-3 xl:col-span-7"
           >
+            {renderedChannels.length === 0 && (
+              <div className="flex flex-col items-center justify-center gap-3 rounded-2xl border border-outline bg-surface-container-low p-8 text-center">
+                <p className="font-headline text-lg font-semibold text-on-surface">
+                  No channels in this category yet
+                </p>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setActiveMainCategory('All Channels');
+                    setActiveSubCategory('All');
+                    setActiveRawGroup('All Groups');
+                  }}
+                  className="min-h-[44px] cursor-pointer rounded-full bg-primary px-5 py-2 font-label text-sm font-semibold text-on-primary"
+                >
+                  Show All Channels
+                </button>
+              </div>
+            )}
             {renderedChannels.map((ch) => {
               const isSelected = ch.id === activeChannel.id;
               return (
@@ -391,6 +630,7 @@ export function LiveTvView({
               <div className="flex flex-wrap items-center gap-2.5 pt-1">
                 <button
                   type="button"
+                  data-default-focus="true"
                   onClick={() => onWatchLive(activeChannel)}
                   className="inline-flex min-h-[48px] flex-1 cursor-pointer items-center justify-center gap-2 rounded-full bg-primary px-6 py-3 font-body text-base font-semibold text-on-primary shadow-xl transition-transform hover:scale-[1.02] focus:outline-none focus-visible:ring-4 focus-visible:ring-primary/50 whitespace-nowrap"
                 >
@@ -447,6 +687,7 @@ export function LiveTvView({
               </div>
               <button
                 type="button"
+                data-default-focus="true"
                 onClick={() => onWatchLive(activeChannel)}
                 className="inline-flex min-h-[48px] shrink-0 cursor-pointer items-center gap-2 rounded-full bg-primary px-5 py-2.5 font-label text-sm font-bold text-on-primary shadow-lg focus:outline-none focus-visible:ring-4 focus-visible:ring-primary/50"
               >
@@ -461,6 +702,24 @@ export function LiveTvView({
 
         {/* Single-Pane Touch Channel List (min 48dp touch targets) */}
         <section aria-label="Live Channels" className="flex flex-col gap-3">
+          {renderedChannels.length === 0 && (
+            <div className="flex flex-col items-center justify-center gap-3 rounded-2xl border border-outline bg-surface-container-low p-7 text-center">
+              <p className="font-headline text-base font-semibold text-on-surface">
+                No channels in this category yet
+              </p>
+              <button
+                type="button"
+                onClick={() => {
+                  setActiveMainCategory('All Channels');
+                  setActiveSubCategory('All');
+                  setActiveRawGroup('All Groups');
+                }}
+                className="min-h-[44px] cursor-pointer rounded-full bg-primary px-5 py-2 font-label text-sm font-semibold text-on-primary"
+              >
+                Show All Channels
+              </button>
+            </div>
+          )}
           {renderedChannels.map((ch) => {
             const isSelected = ch.id === activeChannel.id;
             return (
@@ -560,6 +819,7 @@ export function LiveTvView({
             <div className="flex flex-wrap items-center gap-3.5">
               <button
                 type="button"
+                data-default-focus="true"
                 onClick={() => onWatchLive(activeChannel)}
                 className="inline-flex cursor-pointer items-center justify-center gap-2.5 rounded-full bg-primary px-7 py-3 font-body text-[19px] font-semibold text-on-primary shadow-xl transition-transform duration-150 hover:scale-105 focus:scale-105 focus:outline-none focus-visible:ring-4 focus-visible:ring-primary/50 whitespace-nowrap"
               >
@@ -615,6 +875,24 @@ export function LiveTvView({
         </div>
 
         <div className="flex flex-col gap-4">
+          {renderedChannels.length === 0 && (
+            <div className="flex flex-col items-center justify-center gap-3 rounded-2xl border border-outline bg-surface-container-low p-8 text-center">
+              <p className="font-headline text-xl font-semibold text-on-surface">
+                No channels in this category yet
+              </p>
+              <button
+                type="button"
+                onClick={() => {
+                  setActiveMainCategory('All Channels');
+                  setActiveSubCategory('All');
+                  setActiveRawGroup('All Groups');
+                }}
+                className="min-h-[48px] cursor-pointer rounded-full bg-primary px-6 py-2.5 font-label text-base font-semibold text-on-primary"
+              >
+                Show All Channels
+              </button>
+            </div>
+          )}
           {renderedChannels.map((ch) => {
             const isSelectedChannel = ch.id === activeChannel.id;
             return (

@@ -50,6 +50,7 @@ interface SettingsViewProps {
   onUpdateCustomSource: (source: CustomPlaylistSource) => void;
   onToggleCustomSource: (sourceId: string) => void;
   onRemoveCustomSource: (sourceId: string) => void;
+  onDisableOfflineSources?: (offlineIds: string[]) => void;
   onToggleShowDead: () => void;
   onResetDeadStreams: () => void;
   onRefreshAllSources: () => void;
@@ -64,6 +65,7 @@ interface SettingToggleRowProps {
   description: string;
   enabled: boolean;
   highlighted?: boolean;
+  defaultFocus?: boolean;
   onToggle: () => void;
 }
 
@@ -72,6 +74,7 @@ function SettingToggleRow({
   description,
   enabled,
   highlighted,
+  defaultFocus,
   onToggle,
 }: SettingToggleRowProps) {
   return (
@@ -79,6 +82,7 @@ function SettingToggleRow({
       type="button"
       role="switch"
       aria-checked={enabled}
+      data-default-focus={defaultFocus ? 'true' : undefined}
       onClick={onToggle}
       className={`flex min-h-[56px] w-full cursor-pointer items-center justify-between gap-4 rounded-2xl bg-surface-container-low p-4 text-left transition-transform duration-150 focus:outline-none focus-visible:ring-[3px] focus-visible:ring-primary ${
         highlighted
@@ -150,6 +154,7 @@ export function SettingsView({
   onUpdateCustomSource,
   onToggleCustomSource,
   onRemoveCustomSource,
+  onDisableOfflineSources,
   onToggleShowDead,
   onResetDeadStreams,
   onRefreshAllSources,
@@ -339,6 +344,7 @@ export function SettingsView({
                 description={`Match stream cap to your ${displayProfile.resolutionLabel} screen`}
                 enabled={settings.autoResolution}
                 highlighted
+                defaultFocus
                 onToggle={() => onToggleSetting('autoResolution')}
               />
               <SettingToggleRow
@@ -632,6 +638,7 @@ export function SettingsView({
           onUpdateCustomSource={onUpdateCustomSource}
           onToggleCustomSource={onToggleCustomSource}
           onRemoveCustomSource={onRemoveCustomSource}
+          onDisableOfflineSources={onDisableOfflineSources}
           onToggleShowDead={onToggleShowDead}
           onResetDeadStreams={onResetDeadStreams}
           onRefreshAll={onRefreshAllSources}

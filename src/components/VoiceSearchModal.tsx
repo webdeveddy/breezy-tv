@@ -165,12 +165,37 @@ export function VoiceSearchModal({
     };
   }, [commitTranscript, startListening, voiceMicEnabled]);
 
+  const modalRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    requestAnimationFrame(() => {
+      const target =
+        modalRef.current?.querySelector<HTMLElement>('[data-default-focus="true"]:not([disabled])') ??
+        modalRef.current?.querySelector<HTMLElement>('button:not([disabled])');
+      target?.focus({ preventScroll: true });
+    });
+  }, []);
+
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape' || e.key === 'Backspace' || e.key === 'BrowserBack') {
         e.preventDefault();
         e.stopPropagation();
         onClose();
+        return;
+      }
+      if (e.key === 'ArrowLeft' || e.key === 'ArrowRight' || e.key === 'ArrowUp' || e.key === 'ArrowDown') {
+        const container = modalRef.current;
+        if (!container) return;
+        const buttons = Array.from(container.querySelectorAll<HTMLElement>('button:not([disabled])'));
+        if (buttons.length === 0) return;
+        e.preventDefault();
+        e.stopPropagation();
+        const active = document.activeElement as HTMLElement | null;
+        const idx = active ? buttons.indexOf(active) : -1;
+        const delta = e.key === 'ArrowLeft' || e.key === 'ArrowUp' ? -1 : 1;
+        const nextIdx = idx === -1 ? 0 : (idx + delta + buttons.length) % buttons.length;
+        buttons[nextIdx].focus({ preventScroll: true });
       }
     };
     window.addEventListener('keydown', onKeyDown, true);
@@ -187,7 +212,10 @@ export function VoiceSearchModal({
       aria-label="Alexa & Voice Search"
       className="fixed inset-0 z-50 flex items-center justify-center bg-[#0B0D12]/90 p-6 backdrop-blur-xl"
     >
-      <div className="relative flex w-full max-w-2xl flex-col items-center gap-6 rounded-3xl border border-[#00D4FF]/45 bg-surface-container p-8 text-center shadow-[0_28px_90px_rgba(0,212,255,0.2)]">
+      <div
+        ref={modalRef}
+        className="relative flex w-full max-w-2xl flex-col items-center gap-6 rounded-3xl border border-[#00D4FF]/45 bg-surface-container p-8 text-center shadow-[0_28px_90px_rgba(0,212,255,0.2)]"
+      >
         <button
           type="button"
           onClick={onClose}
@@ -278,6 +306,7 @@ export function VoiceSearchModal({
           {status === 'disabled' ? (
             <button
               type="button"
+              data-default-focus="true"
               onClick={() => {
                 onClose();
                 onOpenSettings();
@@ -289,6 +318,7 @@ export function VoiceSearchModal({
           ) : (
             <button
               type="button"
+              data-default-focus="true"
               onClick={startListening}
               className="inline-flex cursor-pointer items-center gap-2 rounded-full bg-primary px-7 py-3 font-label text-base font-semibold text-on-primary shadow-lg transition-transform hover:scale-105 focus:outline-none focus-visible:ring-4 focus-visible:ring-primary/50"
             >

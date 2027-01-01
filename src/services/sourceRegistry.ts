@@ -57,15 +57,20 @@ export const EPG_CACHE_FRESH_MS = 25 * 60 * 1000; // 25 minutes
 
 const PRIORITY_SOURCE_ORDER = new Map<string, number>([
   ['plutotv-ca', 0],
-  ['plex-ca', 1],
-  ['samsung-tv-plus', 2],
-  ['m3u-codes-world', 3],
-  ['free-tv-iptv', 4],
-  ['iptv-org-movies', 5],
-  ['iptv-org-news', 6],
-  ['iptv-org-sports', 7],
-  ['iptv-org-kids', 8],
-  ['iptv-org-documentary', 9],
+  ['plutotv-us', 1],
+  ['plex-ca', 2],
+  ['plex-us', 3],
+  ['samsung-tv-plus', 4],
+  ['samsung-tv-plus-ca', 5],
+  ['roku-all', 6],
+  ['m3u-codes-world', 7],
+  ['m3u-codes-football', 8],
+  ['free-tv-iptv', 9],
+  ['iptv-org-movies', 10],
+  ['iptv-org-news', 11],
+  ['iptv-org-sports', 12],
+  ['iptv-org-kids', 13],
+  ['iptv-org-documentary', 14],
 ]);
 
 export function getDefaultRegistryConfig(): SourceRegistryConfig {
@@ -150,6 +155,15 @@ export function buildXtreamPlaylistUrl(
   return u.toString();
 }
 
+const MAC_RE = /^([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}$/;
+
+function formatMac(raw?: string): string {
+  const cleaned = (raw ?? '').trim().toUpperCase().replace(/-/g, ':');
+  if (MAC_RE.test(cleaned)) return cleaned;
+  const hex = cleaned.replace(/[^0-9A-F]/g, '');
+  return hex.length === 12 ? hex.match(/.{2}/g)!.join(':') : cleaned;
+}
+
 export function createCustomSource(input: {
   name: string;
   kind: PlaylistSourceKind;
@@ -157,8 +171,11 @@ export function createCustomSource(input: {
   xtreamServer?: string;
   xtreamUsername?: string;
   xtreamPassword?: string;
+  stalkerPortalUrl?: string;
+  stalkerMac?: string;
 }): CustomPlaylistSource {
   let finalUrl = (input.url ?? '').trim();
+  let formattedMac: string | undefined;
 
   if (input.kind === 'hdhomerun' && !finalUrl) {
     finalUrl = 'http://hdhomerun.local/lineup.m3u';
@@ -171,6 +188,16 @@ export function createCustomSource(input: {
       input.xtreamUsername,
       input.xtreamPassword
     );
+  } else if (input.kind === 'stalker') {
+    const portal = (input.stalkerPortalUrl ?? '').trim().replace(/\/+$/, '');
+    formattedMac = formatMac(input.stalkerMac);
+    if (!portal || !isSafeHttpUrl(portal)) {
+      throw new Error('Stalker / MAG requires a valid http:// or https:// Portal URL.');
+    }
+    if (!MAC_RE.test(formattedMac)) {
+      throw new Error('Stalker / MAG requires a valid MAC address (e.g. 00:1A:79:12:34:56).');
+    }
+    finalUrl = portal;
   }
 
   if (!isSafeHttpUrl(finalUrl)) {
@@ -179,13 +206,23 @@ export function createCustomSource(input: {
 
   return {
     id: `custom-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-    name: input.name.trim() || (input.kind === 'hdhomerun' ? 'Local HDHomeRun' : 'Custom Playlist'),
+    name:
+      input.name.trim() ||
+      (input.kind === 'hdhomerun'
+        ? 'Local HDHomeRun'
+        : input.kind === 'stalker'
+          ? 'Stalker / MAG Portal'
+          : input.kind === 'xtream'
+            ? 'Xtream Codes Server'
+            : 'Custom Playlist'),
     kind: input.kind,
     url: finalUrl,
     enabled: true,
     xtreamServer: input.xtreamServer?.trim(),
     xtreamUsername: input.xtreamUsername?.trim(),
     xtreamPassword: input.xtreamPassword?.trim(),
+    stalkerPortalUrl: input.kind === 'stalker' ? finalUrl : undefined,
+    stalkerMac: formattedMac,
     addedAt: Date.now(),
   };
 }
@@ -199,6 +236,8 @@ export function updateCustomSource(
     xtreamServer?: string;
     xtreamUsername?: string;
     xtreamPassword?: string;
+    stalkerPortalUrl?: string;
+    stalkerMac?: string;
   }
 ): CustomPlaylistSource {
   const rebuilt = createCustomSource(input);
@@ -428,9 +467,62 @@ export async function syncAllActivePlaylists(
   const FAST_WAVE_IDS = new Set([
     'm3u-codes-world',
     'plutotv-ca',
+    'plutotv-us',
     'plex-ca',
+    'plex-us',
     'samsung-tv-plus',
+    'samsung-tv-plus-ca',
+    'roku-all',
   ]);
+
+  const fetchStalkerM3uText = async (portalUrl: string, mac: string): Promise<string> => {
+    if (!hasNativeProxyBridge()) {
+      const res = await fetch('/api/sources/stalker-m3u', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ portalUrl, mac }),
+      });
+      const ct = res.headers.get('content-type') ?? '';
+      if (res.ok && ct.includes('application/json')) {
+        const data = (await res.json()) as { content?: string; error?: string };
+        if (data.content) return data.content;
+      }
+      const errJson = (await res.json().catch(() => ({}))) as { error?: string };
+      throw new Error(errJson.error || `Stalker portal returned HTTP ${res.status}.`);
+    }
+
+    // Native Firestick APK bridge fallback via /__native_proxy
+    const base = portalUrl.replace(/\/+$/, '');
+    const endpoint = base.endsWith('.php') ? base : `${base}/portal.php`;
+    const hsRes = await fetch(
+      buildNativeProxyRawUrl(
+        `${endpoint}?type=stb&action=handshake&token=&JsHttpRequest=1-xml`
+      )
+    );
+    if (!hsRes.ok) throw new Error(`Stalker handshake returned HTTP ${hsRes.status}.`);
+    const hs = (await hsRes.json()) as { js?: { token?: string } };
+    if (!hs?.js?.token) throw new Error('Stalker portal rejected handshake.');
+
+    const chRes = await fetch(
+      buildNativeProxyRawUrl(
+        `${endpoint}?type=itv&action=get_all_channels&JsHttpRequest=1-xml&token=${encodeURIComponent(hs.js.token)}`
+      )
+    );
+    if (!chRes.ok) throw new Error(`Stalker channels returned HTTP ${chRes.status}.`);
+    const chJson = (await chRes.json()) as {
+      js?: { data?: Array<{ name?: string; number?: string | number; cmd?: string; logo?: string }> };
+    };
+    const lines = ['#EXTM3U'];
+    for (const ch of (chJson.js?.data ?? []).slice(0, 1200)) {
+      const url = (ch.cmd ?? '').replace(/^(ffmpeg|ffrt\d*|auto)\s+/i, '').trim();
+      if (!isSafeHttpUrl(url)) continue;
+      lines.push(
+        `#EXTINF:-1 tvg-chno="${ch.number ?? ''}" tvg-logo="${ch.logo ?? ''}" group-title="Stalker Live",${ch.name ?? 'Live Channel'}`
+      );
+      lines.push(url);
+    }
+    return lines.join('\n');
+  };
 
   const loadDefaultSource = async (src: (typeof activeDefaults)[number], emitImmediately: boolean) => {
     const loading: SourceLoadStatus = { sourceId: src.id, state: 'loading', channelCount: 0 };
@@ -478,10 +570,13 @@ export async function syncAllActivePlaylists(
     options.onSourceStatus?.(loading);
 
     try {
-      const text = await fetchPlaylistText({
-        url: src.url,
-        bypassCache: options.bypassCache,
-      });
+      const text =
+        src.kind === 'stalker' && src.stalkerPortalUrl && src.stalkerMac
+          ? await fetchStalkerM3uText(src.stalkerPortalUrl, src.stalkerMac)
+          : await fetchPlaylistText({
+              url: src.url,
+              bypassCache: options.bypassCache,
+            });
       const parsed = await parseM3uAsync(text, {
         sourceId: src.id,
         sourceName: src.name,

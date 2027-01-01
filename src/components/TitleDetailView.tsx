@@ -24,6 +24,7 @@ export function TitleDetailView({
       <div className="flex flex-1 flex-col items-start gap-6">
         <button
           type="button"
+          data-default-focus="true"
           onClick={onBack}
           className="inline-flex min-h-[44px] cursor-pointer items-center gap-2 rounded-full border border-outline bg-surface-container px-5 py-2.5 font-body text-base font-medium text-on-surface hover:border-primary focus:outline-none focus-visible:ring-2 focus-visible:ring-primary"
         >
@@ -104,6 +105,7 @@ export function TitleDetailView({
           <div className="flex flex-wrap items-center gap-3 pt-2">
             <button
               type="button"
+              data-default-focus="true"
               onClick={() => onWatchLive(channel)}
               className="inline-flex min-h-[48px] cursor-pointer items-center justify-center gap-2.5 rounded-full bg-primary px-8 py-3 font-body text-lg font-semibold text-on-primary shadow-xl transition-transform hover:scale-[1.03] focus:outline-none focus-visible:ring-4 focus-visible:ring-primary/50 whitespace-nowrap"
             >

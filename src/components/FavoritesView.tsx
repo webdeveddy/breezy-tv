@@ -99,6 +99,7 @@ export function FavoritesView({
             )}
             <button
               type="button"
+              data-default-focus="true"
               onClick={onBrowseLive}
               className="inline-flex min-h-[48px] cursor-pointer items-center gap-2 rounded-full bg-primary px-7 py-3 font-body text-base font-semibold text-on-primary shadow-xl focus:outline-none focus-visible:ring-4 focus-visible:ring-primary/50"
             >
@@ -115,7 +116,7 @@ export function FavoritesView({
             gridTemplateColumns: `repeat(${Math.max(1, Math.min(layout.cardColumns, 4))}, minmax(0, 1fr))`,
           }}
         >
-          {visibleChannels.map((ch) => (
+          {visibleChannels.map((ch, idx) => (
             <div
               key={ch.id}
               className="flex h-full flex-col overflow-hidden rounded-2xl border border-outline bg-surface-container transition-transform duration-150 hover:border-primary"
@@ -144,6 +145,7 @@ export function FavoritesView({
                 <div className="flex items-center gap-2 pt-1">
                   <button
                     type="button"
+                    data-default-focus={idx === 0 ? 'true' : undefined}
                     onClick={() => onWatchLive(ch)}
                     className="inline-flex min-h-[44px] flex-1 cursor-pointer items-center justify-center gap-2 rounded-full bg-primary px-4 py-2 font-label text-sm font-semibold text-on-primary focus:outline-none focus-visible:ring-2 focus-visible:ring-primary"
                   >

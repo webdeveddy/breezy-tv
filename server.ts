@@ -272,6 +272,420 @@ async function startServer() {
     }
   });
 
+  const MAC_RE = /^([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}$/;
+
+  async function readPrefixBufferBounded(res: Response, maxBytes: number): Promise<Buffer> {
+    if (!res.body) return Buffer.alloc(0);
+    const reader = res.body.getReader();
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+
+    try {
+      while (total < maxBytes) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value && value.byteLength > 0) {
+          const take = Math.min(value.byteLength, maxBytes - total);
+          chunks.push(take === value.byteLength ? value : value.subarray(0, take));
+          total += take;
+        }
+      }
+    } finally {
+      await reader.cancel().catch(() => {});
+    }
+    return Buffer.concat(chunks);
+  }
+
+  /**
+   * Pre-commit live link verifier (6-second timeout, SSRF-protected):
+   * - Confirms HTTP 200 OK (following valid redirects)
+   * - M3U/M3U8: inspects first 512 bytes for #EXTM3U and prefix for #EXTINF
+   * - XMLTV .xml.gz: validates gzip magic bytes (0x1F 0x8B) or <tv XML root
+   * - Xtream / Stalker: validates auth/handshake JSON before saving
+   */
+  app.post('/api/sources/verify', async (req, res) => {
+    const started = Date.now();
+    const body = (req.body ?? {}) as {
+      kind?: 'm3u' | 'epg' | 'xtream' | 'stalker' | 'hdhomerun';
+      sourceId?: string;
+      url?: string;
+      xtreamServer?: string;
+      xtreamUsername?: string;
+      xtreamPassword?: string;
+      stalkerPortalUrl?: string;
+      stalkerMac?: string;
+    };
+
+    const kind = body.kind ?? 'm3u';
+
+    try {
+      if (kind === 'xtream') {
+        const server = typeof body.xtreamServer === 'string' ? body.xtreamServer.trim().replace(/\/+$/, '') : '';
+        const username = typeof body.xtreamUsername === 'string' ? body.xtreamUsername.trim() : '';
+        const password = typeof body.xtreamPassword === 'string' ? body.xtreamPassword.trim() : '';
+
+        if (!server || !username || !password) {
+          res.json({
+            ok: false,
+            badge: 'invalid_playlist',
+            reason: 'Xtream Codes requires Server URL, Username, and Password.',
+            latencyMs: Date.now() - started,
+          });
+          return;
+        }
+
+        const authUrl = new URL(`${server}/player_api.php`);
+        authUrl.searchParams.set('username', username);
+        authUrl.searchParams.set('password', password);
+
+        const upstream = await safeFetchExternal(authUrl.toString(), {
+          timeoutMs: 6000,
+          maxRedirects: 4,
+        });
+        const latencyMs = Date.now() - started;
+
+        if (!upstream.ok) {
+          await upstream.body?.cancel().catch(() => {});
+          res.json({
+            ok: false,
+            badge: 'unreachable',
+            httpStatus: upstream.status,
+            reason: `Unreachable: Xtream portal returned HTTP ${upstream.status}`,
+            latencyMs,
+          });
+          return;
+        }
+
+        const text = await readResponseTextBounded(upstream, 65_536);
+        let parsed: { user_info?: { auth?: number | string; status?: string } } | null = null;
+        try {
+          parsed = JSON.parse(text) as { user_info?: { auth?: number | string; status?: string } };
+        } catch {
+          parsed = null;
+        }
+
+        const authOk =
+          parsed &&
+          (parsed.user_info?.auth === 1 ||
+            parsed.user_info?.auth === '1' ||
+            parsed.user_info?.status?.toLowerCase() === 'active');
+
+        res.json({
+          ok: Boolean(authOk),
+          badge: authOk ? 'verified' : 'invalid_playlist',
+          httpStatus: upstream.status,
+          reason: authOk
+            ? 'Verified Xtream Codes portal credentials'
+            : 'Invalid Playlist: Xtream authentication rejected or invalid JSON',
+          latencyMs,
+        });
+        return;
+      }
+
+      if (kind === 'stalker') {
+        const portal =
+          typeof body.stalkerPortalUrl === 'string'
+            ? body.stalkerPortalUrl.trim().replace(/\/+$/, '')
+            : '';
+        const mac =
+          typeof body.stalkerMac === 'string'
+            ? body.stalkerMac.trim().toUpperCase().replace(/-/g, ':')
+            : '';
+
+        if (!portal || !MAC_RE.test(mac)) {
+          res.json({
+            ok: false,
+            badge: 'invalid_playlist',
+            reason: 'Stalker / MAG requires a valid Portal URL and MAC address (XX:XX:XX:XX:XX:XX).',
+            latencyMs: Date.now() - started,
+          });
+          return;
+        }
+
+        const candidates = portal.endsWith('.php')
+          ? [`${portal}?type=stb&action=handshake&token=&JsHttpRequest=1-xml`]
+          : [
+              `${portal}/portal.php?type=stb&action=handshake&token=&JsHttpRequest=1-xml`,
+              `${portal}/server/load.php?type=stb&action=handshake&token=&JsHttpRequest=1-xml`,
+            ];
+
+        let lastStatus = 0;
+        let lastErr = 'Stalker portal handshake failed';
+
+        for (const hsUrl of candidates) {
+          try {
+            const upstream = await safeFetchExternal(hsUrl, {
+              timeoutMs: 6000,
+              maxRedirects: 4,
+              headers: {
+                Cookie: `mac=${encodeURIComponent(mac)}; stb_lang=en; timezone=UTC`,
+                'X-User-Agent': 'Model: MAG250; Link: WiFi',
+              },
+            });
+            lastStatus = upstream.status;
+            if (!upstream.ok) {
+              await upstream.body?.cancel().catch(() => {});
+              lastErr = `Unreachable: Stalker portal returned HTTP ${upstream.status}`;
+              continue;
+            }
+            const text = await readResponseTextBounded(upstream, 65_536);
+            const parsed = JSON.parse(text) as { js?: { token?: string } };
+            if (parsed?.js?.token) {
+              res.json({
+                ok: true,
+                badge: 'verified',
+                httpStatus: upstream.status,
+                reason: 'Verified Stalker / MAG portal handshake',
+                latencyMs: Date.now() - started,
+              });
+              return;
+            }
+            lastErr = 'Invalid Playlist: Stalker handshake returned no session token';
+          } catch (e) {
+            lastErr = e instanceof Error ? e.message : 'Stalker handshake error';
+          }
+        }
+
+        res.json({
+          ok: false,
+          badge: lastStatus >= 400 || lastStatus === 0 ? 'unreachable' : 'invalid_playlist',
+          httpStatus: lastStatus || undefined,
+          reason: lastErr,
+          latencyMs: Date.now() - started,
+        });
+        return;
+      }
+
+      // M3U / M3U8 or EPG (.xml.gz) verification
+      let targetUrl = typeof body.url === 'string' ? body.url.trim() : '';
+      let isBuiltin = false;
+
+      if (!targetUrl && typeof body.sourceId === 'string' && body.sourceId.trim()) {
+        const defSrc = DEFAULT_SOURCES_REGISTRY.find((s) => s.id === body.sourceId!.trim());
+        const defEpg = DEFAULT_EPG_FEEDS.find((f) => f.id === body.sourceId!.trim());
+        if (defSrc) {
+          targetUrl = defSrc.url;
+          isBuiltin = true;
+        } else if (defEpg) {
+          targetUrl = defEpg.url;
+          isBuiltin = true;
+        }
+      }
+
+      if (!targetUrl) {
+        res.status(400).json({
+          ok: false,
+          badge: 'invalid_playlist',
+          reason: 'Missing URL to verify.',
+          latencyMs: Date.now() - started,
+        });
+        return;
+      }
+
+      const upstream = await safeFetchExternal(targetUrl, {
+        timeoutMs: 6000,
+        maxRedirects: 5,
+        requireBuiltinAllowlist: isBuiltin,
+      });
+      const latencyMs = Date.now() - started;
+
+      if (!upstream.ok) {
+        await upstream.body?.cancel().catch(() => {});
+        res.json({
+          ok: false,
+          badge: 'unreachable',
+          httpStatus: upstream.status,
+          reason: `Unreachable: Server returned HTTP ${upstream.status}`,
+          latencyMs,
+        });
+        return;
+      }
+
+      const prefixBuf = await readPrefixBufferBounded(upstream, 6144);
+
+      if (kind === 'epg') {
+        const isGzip = prefixBuf.length >= 2 && prefixBuf[0] === 0x1f && prefixBuf[1] === 0x8b;
+        const head512 = prefixBuf.subarray(0, 512).toString('utf8').replace(/^\uFEFF/, '');
+        const isXml = head512.includes('<tv') || head512.trimStart().startsWith('<?xml');
+
+        res.json({
+          ok: isGzip || isXml,
+          badge: isGzip || isXml ? 'verified' : 'invalid_playlist',
+          httpStatus: upstream.status,
+          reason: isGzip
+            ? 'Verified compressed XMLTV (.xml.gz)'
+            : isXml
+              ? 'Verified XMLTV guide feed'
+              : 'Invalid Playlist: Missing gzip magic bytes (0x1F 0x8B) or <tv XML root',
+          latencyMs,
+        });
+        return;
+      }
+
+      const head512 = prefixBuf.subarray(0, 512).toString('utf8').replace(/^\uFEFF/, '');
+      const fullPrefix = prefixBuf.toString('utf8').replace(/^\uFEFF/, '');
+      const hasExtM3u = head512.trimStart().startsWith('#EXTM3U');
+      const hasExtInf = /#EXTINF\s*:/i.test(fullPrefix);
+
+      res.json({
+        ok: hasExtM3u && hasExtInf,
+        badge: hasExtM3u && hasExtInf ? 'verified' : 'invalid_playlist',
+        httpStatus: upstream.status,
+        reason:
+          hasExtM3u && hasExtInf
+            ? 'Verified M3U playlist (#EXTM3U + #EXTINF)'
+            : hasExtM3u
+              ? 'Invalid Playlist: Missing #EXTINF entries'
+              : 'Invalid Playlist: Missing #EXTM3U header',
+        latencyMs,
+      });
+    } catch (err) {
+      const latencyMs = Date.now() - started;
+      const isTimeout = err instanceof Error && err.name === 'AbortError';
+      res.json({
+        ok: false,
+        badge: 'unreachable',
+        reason: isTimeout
+          ? 'Unreachable: Timed out after 6 seconds'
+          : err instanceof Error
+            ? `Unreachable: ${err.message}`
+            : 'Unreachable: Verification failed',
+        latencyMs,
+      });
+    }
+  });
+
+  /**
+   * SSRF-protected Stalker / MAG Portal channel loader.
+   * Performs MAC handshake -> fetches ITV channels & genres -> returns clean M3U text.
+   */
+  app.post('/api/sources/stalker-m3u', async (req, res) => {
+    try {
+      const { portalUrl, mac } = (req.body ?? {}) as { portalUrl?: string; mac?: string };
+      const cleanPortal = typeof portalUrl === 'string' ? portalUrl.trim().replace(/\/+$/, '') : '';
+      const cleanMac =
+        typeof mac === 'string' ? mac.trim().toUpperCase().replace(/-/g, ':') : '';
+
+      if (!cleanPortal || !MAC_RE.test(cleanMac)) {
+        res.status(400).json({ error: 'Valid Stalker Portal URL and MAC address are required.' });
+        return;
+      }
+
+      const baseEndpoint = cleanPortal.endsWith('.php')
+        ? cleanPortal
+        : `${cleanPortal}/portal.php`;
+      const baseHeaders = {
+        Cookie: `mac=${encodeURIComponent(cleanMac)}; stb_lang=en; timezone=UTC`,
+        'X-User-Agent': 'Model: MAG250; Link: WiFi',
+      };
+
+      const hsRes = await safeFetchExternal(
+        `${baseEndpoint}?type=stb&action=handshake&token=&JsHttpRequest=1-xml`,
+        { timeoutMs: 8000, maxRedirects: 4, headers: baseHeaders }
+      );
+      if (!hsRes.ok) {
+        res.status(502).json({ error: `Stalker handshake returned HTTP ${hsRes.status}.` });
+        return;
+      }
+      const hsJson = JSON.parse(await readResponseTextBounded(hsRes, 65_536)) as {
+        js?: { token?: string };
+      };
+      const token = hsJson?.js?.token;
+      if (!token) {
+        res.status(502).json({ error: 'Stalker portal rejected MAC handshake.' });
+        return;
+      }
+
+      const authHeaders = {
+        ...baseHeaders,
+        Authorization: `Bearer ${token}`,
+      };
+
+      const [genresRes, chRes] = await Promise.all([
+        safeFetchExternal(
+          `${baseEndpoint}?type=itv&action=get_genres&JsHttpRequest=1-xml`,
+          { timeoutMs: 8000, maxRedirects: 4, headers: authHeaders }
+        ).catch(() => null),
+        safeFetchExternal(
+          `${baseEndpoint}?type=itv&action=get_all_channels&JsHttpRequest=1-xml`,
+          { timeoutMs: 12000, maxRedirects: 4, headers: authHeaders }
+        ),
+      ]);
+
+      if (!chRes.ok) {
+        res.status(502).json({ error: `Stalker channel list returned HTTP ${chRes.status}.` });
+        return;
+      }
+
+      const genreMap = new Map<string, string>();
+      if (genresRes && genresRes.ok) {
+        try {
+          const gJson = JSON.parse(await readResponseTextBounded(genresRes, 256_000)) as {
+            js?: Array<{ id?: string | number; title?: string }>;
+          };
+          for (const g of gJson.js ?? []) {
+            if (g.id !== undefined && g.title) {
+              genreMap.set(String(g.id), String(g.title).replace(/[\r\n"]/g, ' '));
+            }
+          }
+        } catch {
+          // Genres are optional metadata
+        }
+      }
+
+      const chJson = JSON.parse(await readResponseTextBounded(chRes, MAX_M3U_BYTES)) as {
+        js?: {
+          data?: Array<{
+            id?: string | number;
+            name?: string;
+            number?: string | number;
+            cmd?: string;
+            logo?: string;
+            tv_genre_id?: string | number;
+            xmltv_id?: string;
+          }>;
+        };
+      };
+
+      const rows = (chJson.js?.data ?? []).slice(0, 1500);
+      const lines: string[] = ['#EXTM3U'];
+
+      for (const ch of rows) {
+        const rawCmd = typeof ch.cmd === 'string' ? ch.cmd.trim() : '';
+        const streamUrl = rawCmd.replace(/^(ffmpeg|ffrt\d*|auto)\s+/i, '').trim();
+        if (!streamUrl.startsWith('http://') && !streamUrl.startsWith('https://')) continue;
+
+        const safeName = String(ch.name ?? 'Live Channel').replace(/[\r\n]/g, ' ').trim();
+        const safeGroup = (genreMap.get(String(ch.tv_genre_id ?? '')) ?? 'Stalker Live').replace(
+          /[\r\n"]/g,
+          ' '
+        );
+        const safeTvgId = String(ch.xmltv_id ?? '').replace(/[\r\n"]/g, '');
+        const safeLogo =
+          typeof ch.logo === 'string' && ch.logo.startsWith('http')
+            ? ch.logo.replace(/[\r\n"]/g, '')
+            : '';
+        const safeNum = ch.number ? String(ch.number).replace(/[^\d]/g, '') : '';
+
+        lines.push(
+          `#EXTINF:-1 tvg-id="${safeTvgId}" tvg-chno="${safeNum}" tvg-logo="${safeLogo}" group-title="${safeGroup}",${safeName}`
+        );
+        lines.push(streamUrl);
+      }
+
+      if (lines.length <= 1) {
+        res.status(502).json({ error: 'Stalker portal returned no playable channel URLs.' });
+        return;
+      }
+
+      res.json({ content: lines.join('\n'), cached: false });
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Failed to load Stalker portal channels.',
+      });
+    }
+  });
+
   /**
    * Stream-decompress compressed (.xml.gz) XMLTV EPG feeds off the client thread,
    * cached for 30 minutes in memory and returning ONLY programmes matching active playlist channel IDs.

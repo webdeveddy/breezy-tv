@@ -15,8 +15,6 @@ import android.content.pm.PackageManager;
 import android.content.res.Configuration;
 import android.graphics.Color;
 import android.graphics.drawable.Icon;
-import android.media.AudioAttributes;
-import android.media.AudioFocusRequest;
 import android.media.AudioManager;
 import android.net.ConnectivityManager;
 import android.net.Uri;
@@ -29,6 +27,7 @@ import android.util.Rational;
 import android.view.KeyEvent;
 import android.view.View;
 import android.view.Window;
+import android.view.WindowManager;
 import android.webkit.JavascriptInterface;
 import android.webkit.WebResourceRequest;
 import android.webkit.WebResourceResponse;
@@ -88,25 +87,16 @@ public class MainActivity extends BridgeActivity {
     private boolean tvWebViewConfigured = false;
     private boolean mediaWebViewConfigured = false;
 
-    private AudioManager audioManager;
-    private AudioFocusRequest audioFocusRequest;
-
-    private final AudioManager.OnAudioFocusChangeListener audioFocusListener = focusChange -> {
-        if (
-            focusChange == AudioManager.AUDIOFOCUS_LOSS ||
-            focusChange == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT
-        ) {
-            dispatchAudioInterruptToWeb("focus_loss");
-        }
-    };
-
     private final BroadcastReceiver mediaBroadcastReceiver = new BroadcastReceiver() {
         @Override
         public void onReceive(Context context, Intent intent) {
             if (intent == null || intent.getAction() == null) return;
             String action = intent.getAction();
             if (AudioManager.ACTION_AUDIO_BECOMING_NOISY.equals(action)) {
-                dispatchAudioInterruptToWeb("becoming_noisy");
+                // Only auto-pause on mobile/tablet headphone or Bluetooth disconnect (never Fire TV HDMI handshakes)
+                if (!isTvDevice()) {
+                    dispatchAudioInterruptToWeb("becoming_noisy");
+                }
             } else if (ACTION_PIP_TOGGLE.equals(action)) {
                 dispatchPipActionToWeb("toggle");
             } else if (ACTION_PIP_CLOSE.equals(action)) {
@@ -121,7 +111,6 @@ public class MainActivity extends BridgeActivity {
         // Enable generous HTTP keep-alive pooling for fast HLS segment reuse on Firestick
         System.setProperty("http.keepAlive", "true");
         System.setProperty("http.maxConnections", "16");
-        audioManager = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
         if (isTvDevice()) {
             setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE);
         }
@@ -142,7 +131,6 @@ public class MainActivity extends BridgeActivity {
     @Override
     public void onDestroy() {
         unregisterMediaReceivers();
-        abandonAudioFocusInternal();
         super.onDestroy();
     }
 
@@ -264,40 +252,6 @@ public class MainActivity extends BridgeActivity {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return false;
         PackageManager pm = getPackageManager();
         return pm != null && pm.hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE);
-    }
-
-    private void requestAudioFocusInternal() {
-        if (audioManager == null) return;
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            AudioAttributes attrs = new AudioAttributes.Builder()
-                .setUsage(AudioAttributes.USAGE_MEDIA)
-                .setContentType(AudioAttributes.CONTENT_TYPE_MOVIE)
-                .build();
-            audioFocusRequest = new AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
-                .setAudioAttributes(attrs)
-                .setAcceptsDelayedFocusGain(true)
-                .setOnAudioFocusChangeListener(audioFocusListener)
-                .build();
-            audioManager.requestAudioFocus(audioFocusRequest);
-        } else {
-            audioManager.requestAudioFocus(
-                audioFocusListener,
-                AudioManager.STREAM_MUSIC,
-                AudioManager.AUDIOFOCUS_GAIN
-            );
-        }
-    }
-
-    private void abandonAudioFocusInternal() {
-        if (audioManager == null) return;
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            if (audioFocusRequest != null) {
-                audioManager.abandonAudioFocusRequest(audioFocusRequest);
-                audioFocusRequest = null;
-            }
-        } else {
-            audioManager.abandonAudioFocus(audioFocusListener);
-        }
     }
 
     private boolean enterPiPModeInternal() {
@@ -1002,10 +956,16 @@ public class MainActivity extends BridgeActivity {
         public void setPlaybackActive(boolean active) {
             isPlaybackActive = active;
             runOnUiThread(() -> {
+                Window window = getWindow();
+                if (window == null) return;
+                // Keep Fire TV / mobile display awake during active streaming.
+                // Chromium WebView manages Android AudioFocus natively for <video>; requesting
+                // a separate AudioFocus handle here causes Chromium to steal focus from MainActivity
+                // and trigger a false AUDIOFOCUS_LOSS pause 0.5s after playback starts.
                 if (active) {
-                    requestAudioFocusInternal();
+                    window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
                 } else {
-                    abandonAudioFocusInternal();
+                    window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
                 }
             });
         }

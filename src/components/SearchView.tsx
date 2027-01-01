@@ -89,6 +89,7 @@ export function SearchView({
             />
             <input
               type="text"
+              data-default-focus={!layout.isTvMode && !query.trim() ? 'true' : undefined}
               value={query}
               onChange={(e) => setQuery(e.target.value)}
               placeholder="Search live channels, shows, or providers..."
@@ -155,10 +156,15 @@ export function SearchView({
             </div>
 
             <div className="grid grid-cols-6 gap-2">
-              {LETTERS.map((letter) => (
+              {LETTERS.map((letter, idx) => (
                 <button
                   key={letter}
                   type="button"
+                  data-default-focus={
+                    layout.isTvMode && idx === 0 && (!query.trim() || results.length === 0)
+                      ? 'true'
+                      : undefined
+                  }
                   onClick={() => setQuery((prev) => prev + letter.toLowerCase())}
                   className="h-11 cursor-pointer rounded-lg border border-outline bg-surface-container font-headline text-[18px] font-semibold text-on-surface transition-colors hover:border-primary focus:bg-primary focus:text-on-primary focus:outline-none focus-visible:ring-2 focus-visible:ring-primary"
                 >
@@ -267,7 +273,7 @@ export function SearchView({
                 gridTemplateColumns: `repeat(${Math.max(1, Math.min(layout.cardColumns, 3))}, minmax(0, 1fr))`,
               }}
             >
-              {results.map((ch) => (
+              {results.map((ch, idx) => (
                 <div
                   key={ch.id}
                   className="flex h-full flex-col overflow-hidden rounded-2xl border border-outline bg-surface-container transition-transform duration-150 hover:border-primary"
@@ -294,6 +300,7 @@ export function SearchView({
                     <div className="flex items-center gap-2 pt-1">
                       <button
                         type="button"
+                        data-default-focus={query.trim().length > 0 && idx === 0 ? 'true' : undefined}
                         onClick={() => onWatchLive(ch)}
                         className="inline-flex min-h-[40px] flex-1 cursor-pointer items-center justify-center gap-1.5 rounded-full bg-primary px-3.5 py-1.5 font-label text-xs font-semibold text-on-primary focus:outline-none focus-visible:ring-2 focus-visible:ring-primary"
                       >

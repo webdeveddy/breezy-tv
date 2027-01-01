@@ -181,6 +181,7 @@ export function UpdatesSettingsPanel({
 
         <button
           type="button"
+          data-default-focus="true"
           onClick={handleManualCheck}
           disabled={checking || installing}
           className="inline-flex cursor-pointer items-center justify-center gap-2.5 rounded-full bg-primary px-7 py-3.5 font-body text-lg font-semibold text-on-primary shadow-xl transition-transform hover:scale-105 focus:outline-none focus-visible:ring-4 focus-visible:ring-primary/50 disabled:opacity-60 whitespace-nowrap"

@@ -188,6 +188,11 @@ export function PlayerOverlay({
   const rippleTimerRef = useRef<number | null>(null);
   const retryAttemptRef = useRef<number>(0);
   const mediaRecoveryCountRef = useRef<number>(0);
+  const openedAtRef = useRef<number>(performance.now());
+  const userPausedRef = useRef<boolean>(false);
+  const autoResumeCountRef = useRef<number>(0);
+  const playFocusTimerRef = useRef<number | null>(null);
+  const drawerTriggerRef = useRef<HTMLElement | null>(null);
   const playBtnRef = useRef<HTMLButtonElement | null>(null);
   const retryBtnRef = useRef<HTMLButtonElement | null>(null);
   const lastSavedSecRef = useRef<number>(0);
@@ -505,6 +510,9 @@ export function PlayerOverlay({
     setDuration(session.fallbackDurationSec ?? 600);
     retryAttemptRef.current = 0;
     mediaRecoveryCountRef.current = 0;
+    openedAtRef.current = performance.now();
+    userPausedRef.current = false;
+    autoResumeCountRef.current = 0;
   }, [session.mediaId, session.episodeId, session.resumeTimeSec, session.fallbackDurationSec]);
 
   // Attach HLS.js / Native HLS streaming engine with automatic backoff, software codec fallback & failover
@@ -897,6 +905,26 @@ export function PlayerOverlay({
       }
     };
     const onPause = () => {
+      // Guard against Fire OS / WebView transient pause glitches during stream startup
+      // when the user did not manually pause playback.
+      if (
+        !userPausedRef.current &&
+        !document.hidden &&
+        !video.ended &&
+        !streamError &&
+        video.readyState >= 2 &&
+        performance.now() - openedAtRef.current < 5000 &&
+        autoResumeCountRef.current < 3
+      ) {
+        autoResumeCountRef.current += 1;
+        window.setTimeout(() => {
+          if (!userPausedRef.current && videoRef.current && videoRef.current.paused && !document.hidden) {
+            videoRef.current.play().catch(() => {});
+          }
+        }, 120);
+        return;
+      }
+
       setIsPlaying(false);
       persistProgressNow();
       if ('mediaSession' in navigator) {
@@ -986,6 +1014,7 @@ export function PlayerOverlay({
     session.mediaId,
     session.nextEpisode,
     settings.autoplayNext,
+    streamError,
     upNextCountdown,
     upNextDismissed,
   ]);
@@ -994,7 +1023,10 @@ export function PlayerOverlay({
   useEffect(() => {
     const onAudioInterrupt = (evt: Event) => {
       const reason = (evt as CustomEvent<{ reason?: string }>).detail?.reason;
+      // On Fire TV / Android TV, Chromium manages audio focus natively; ignore stale native focus_loss events
+      if (reason === 'focus_loss' && layout.isTvMode) return;
       const video = videoRef.current;
+      userPausedRef.current = true;
       if (video && !video.paused) {
         video.pause();
       }
@@ -1011,8 +1043,10 @@ export function PlayerOverlay({
       const video = videoRef.current;
       if (action === 'toggle' && video) {
         if (video.paused) {
+          userPausedRef.current = false;
           video.play().catch(() => {});
         } else {
+          userPausedRef.current = true;
           video.pause();
         }
       } else if (action === 'close') {
@@ -1021,6 +1055,7 @@ export function PlayerOverlay({
     };
 
     const onSleepShutdown = () => {
+      userPausedRef.current = true;
       persistProgressNow();
       cleanupMediaEngine();
     };
@@ -1033,7 +1068,7 @@ export function PlayerOverlay({
       window.removeEventListener('breezy-pip-action', onPipAction);
       window.removeEventListener('breezy-sleep-shutdown', onSleepShutdown);
     };
-  }, [cleanupMediaEngine, flashSeekBadge, handleExit, persistProgressNow]);
+  }, [cleanupMediaEngine, flashSeekBadge, handleExit, layout.isTvMode, persistProgressNow]);
 
   // Background pause (respects active Web/Native PiP so PiP keeps playing)
   useEffect(() => {
@@ -1041,6 +1076,7 @@ export function PlayerOverlay({
       const inWebPiP = Boolean(document.pictureInPictureElement);
       const inNativeAndroid = Boolean(getNativeBridge()?.enterPiP);
       if (document.hidden && videoRef.current && !inWebPiP && !inNativeAndroid) {
+        userPausedRef.current = true;
         videoRef.current.pause();
         persistProgressNow();
       } else if (document.hidden) {
@@ -1064,11 +1100,14 @@ export function PlayerOverlay({
     return () => window.clearTimeout(timer);
   }, [onPlayNextEpisode, session.nextEpisode, upNextCountdown]);
 
-  // Initial focus + OSD timer cleanup
+  // Initial focus (short delay avoids Firestick Select key-up hitting Pause on launch) + OSD timer cleanup
   useEffect(() => {
-    playBtnRef.current?.focus();
     wakeOsd();
+    playFocusTimerRef.current = window.setTimeout(() => {
+      playBtnRef.current?.focus({ preventScroll: true });
+    }, 180);
     return () => {
+      if (playFocusTimerRef.current) window.clearTimeout(playFocusTimerRef.current);
       if (osdTimerRef.current) window.clearTimeout(osdTimerRef.current);
       if (seekBadgeTimerRef.current) window.clearTimeout(seekBadgeTimerRef.current);
       if (unlockHintTimerRef.current) window.clearTimeout(unlockHintTimerRef.current);
@@ -1077,16 +1116,32 @@ export function PlayerOverlay({
     };
   }, [wakeOsd]);
 
-  // Focus active/first option when a contextual player drawer (Sleep Timer, Quality, Audio, CC, External) opens
+  // Focus active/first option when a contextual player drawer (Sleep Timer, Quality, Audio, CC, External) opens;
+  // restore focus to the triggering control when the drawer closes.
+  const prevDrawerRef = useRef<ActiveDrawer>(null);
   useEffect(() => {
-    if (!activeDrawer) return;
-    requestAnimationFrame(() => {
-      const drawer = document.querySelector<HTMLElement>('[data-player-drawer="true"]');
-      const btn =
-        drawer?.querySelector<HTMLElement>('button[aria-pressed="true"]') ??
-        drawer?.querySelector<HTMLElement>('button:not([disabled])');
-      btn?.focus();
-    });
+    if (activeDrawer) {
+      if (!prevDrawerRef.current) {
+        const active = document.activeElement as HTMLElement | null;
+        if (active && active.closest('[data-player-controls="true"]')) {
+          drawerTriggerRef.current = active;
+        }
+      }
+      requestAnimationFrame(() => {
+        const drawer = document.querySelector<HTMLElement>('[data-player-drawer="true"]');
+        const btn =
+          drawer?.querySelector<HTMLElement>('button[aria-pressed="true"]') ??
+          drawer?.querySelector<HTMLElement>('button:not([disabled])');
+        btn?.focus({ preventScroll: true });
+      });
+    } else if (prevDrawerRef.current) {
+      requestAnimationFrame(() => {
+        const target = drawerTriggerRef.current ?? playBtnRef.current;
+        target?.focus({ preventScroll: true });
+        drawerTriggerRef.current = null;
+      });
+    }
+    prevDrawerRef.current = activeDrawer;
   }, [activeDrawer]);
 
   const togglePlayPause = useCallback(() => {
@@ -1094,8 +1149,12 @@ export function PlayerOverlay({
     if (!video) return;
     wakeOsd();
     if (video.paused) {
+      userPausedRef.current = false;
       video.play().catch(() => {});
     } else {
+      // Ignore stray double-fired Select/Play key events right as the stream launches
+      if (performance.now() - openedAtRef.current < 450) return;
+      userPausedRef.current = true;
       video.pause();
     }
   }, [wakeOsd]);
@@ -1237,6 +1296,7 @@ export function PlayerOverlay({
       flashSeekBadge('Invalid stream URL');
       return;
     }
+    userPausedRef.current = true;
     videoRef.current?.pause();
     persistProgressNow();
     const playerName = EXTERNAL_PLAYERS.find((p) => p.id === target)?.name ?? 'External Player';
@@ -1455,8 +1515,10 @@ export function PlayerOverlay({
       if (action === 'PLAY_PAUSE') {
         togglePlayPause();
       } else if (action === 'PLAY') {
+        userPausedRef.current = false;
         videoRef.current?.play().catch(() => {});
       } else if (action === 'PAUSE') {
+        userPausedRef.current = true;
         videoRef.current?.pause();
       } else if (action === 'REWIND') {
         seekBy(-10);
@@ -1532,9 +1594,13 @@ export function PlayerOverlay({
       const cmd = (evt as CustomEvent<{ command?: string }>).detail?.command;
       if (!cmd) return;
       wakeOsd();
-      if (cmd === 'pause') videoRef.current?.pause();
-      else if (cmd === 'play') videoRef.current?.play().catch(() => {});
-      else if (cmd === 'rewind') seekBy(-15);
+      if (cmd === 'pause') {
+        userPausedRef.current = true;
+        videoRef.current?.pause();
+      } else if (cmd === 'play') {
+        userPausedRef.current = false;
+        videoRef.current?.play().catch(() => {});
+      } else if (cmd === 'rewind') seekBy(-15);
       else if (cmd === 'fast_forward') seekBy(15);
       else if (cmd === 'mute') {
         setMuted(true);
@@ -1635,6 +1701,7 @@ export function PlayerOverlay({
                 <button
                   key={opt.levelIndex}
                   type="button"
+                  aria-pressed={selectedQuality === opt.levelIndex}
                   onClick={() => handleSelectQuality(opt.levelIndex)}
                   className={`min-h-[44px] cursor-pointer rounded-full px-4 py-2 font-label text-sm font-semibold focus:outline-none focus-visible:ring-2 focus-visible:ring-primary ${
                     selectedQuality === opt.levelIndex
@@ -1653,6 +1720,7 @@ export function PlayerOverlay({
                 <button
                   key={opt.trackIndex}
                   type="button"
+                  aria-pressed={selectedAudio === opt.trackIndex}
                   onClick={() => handleSelectAudio(opt.trackIndex)}
                   className={`min-h-[44px] cursor-pointer rounded-full px-4 py-2 font-label text-sm font-semibold focus:outline-none focus-visible:ring-2 focus-visible:ring-primary ${
                     selectedAudio === opt.trackIndex
@@ -1670,6 +1738,7 @@ export function PlayerOverlay({
                   <button
                     key={opt.trackIndex}
                     type="button"
+                    aria-pressed={selectedSubtitle === opt.trackIndex}
                     onClick={() => handleSelectSubtitle(opt.trackIndex)}
                     className={`min-h-[44px] cursor-pointer rounded-full px-4 py-2 font-label text-sm font-semibold focus:outline-none focus-visible:ring-2 focus-visible:ring-primary ${
                       selectedSubtitle === opt.trackIndex
