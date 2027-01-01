@@ -11,6 +11,13 @@
     <uses-feature android:name="android.hardware.touchscreen" android:required="false" />
     <uses-feature android:name="android.hardware.microphone" android:required="false" />
 
+    <!-- Package visibility for in-app SpeechRecognizer (keeps voice search inside Breezy TV without launching external Alexa UI) -->
+    <queries>
+        <intent>
+            <action android:name="android.speech.RecognitionService" />
+        </intent>
+    </queries>
+
     <application
         android:allowBackup="true"
         android:banner="@drawable/tv_banner"
@@ -40,11 +47,9 @@
                 <category android:name="android.intent.category.LEANBACK_LAUNCHER" />
             </intent-filter>
 
+            <!-- Local in-app search only (no DEFAULT category, no MEDIA_PLAY_FROM_SEARCH or Amazon global search hijack) -->
             <intent-filter>
                 <action android:name="android.intent.action.SEARCH" />
-                <action android:name="android.media.action.MEDIA_PLAY_FROM_SEARCH" />
-                <action android:name="com.amazon.device.REQUEST_SEARCH" />
-                <category android:name="android.intent.category.DEFAULT" />
             </intent-filter>
 
             <meta-data

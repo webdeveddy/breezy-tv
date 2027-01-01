@@ -1,8 +1,10 @@
-import { useMemo, useState } from 'react';
-import { Delete, Mic, Play, Search } from 'lucide-react';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { Delete, Mic, Play, Search, Sparkles } from 'lucide-react';
 import type { LiveChannel } from '../data/catalog';
-import { useCatalogSearch } from '../hooks/useCatalogSearch';
-import type { SearchIndexItem } from '../workers/catalogWorker';
+import {
+  runSmartCatalogSearch,
+  type ScoredSearchChannel,
+} from '../services/smartSearchEngine';
 import type { AdaptiveLayoutState } from '../services/windowClassEngine';
 import { ChannelArtwork } from './ChannelArtwork';
 
@@ -10,6 +12,9 @@ interface SearchViewProps {
   layout: AdaptiveLayoutState;
   liveChannels: LiveChannel[];
   query: string;
+  /** Increments whenever an Alexa / Voice search triggers from any screen */
+  voiceSearchNonce?: number;
+  lastVoiceSource?: 'alexa' | 'voice' | 'manual';
   onQueryChange: (next: string) => void;
   onActivateVoiceSearch: () => void;
   onOpenDetail: (id: string) => void;
@@ -27,18 +32,92 @@ const SEARCH_FILTERS = [
 ] as const;
 
 const LETTERS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ'.split('');
-const POPULAR_SEARCHES = ['News', 'Movies', 'Sports', 'Pluto', 'Plex', 'Kids'] as const;
+const POPULAR_SEARCHES = ['News', 'Movies', 'Sports', 'Comedy', 'Pluto', 'Kids'] as const;
+
+interface SearchResultCardProps {
+  item: ScoredSearchChannel;
+  defaultFocus?: boolean;
+  onWatchLive: (channel: LiveChannel) => void;
+  onOpenDetail: (id: string) => void;
+}
+
+function SearchResultCard({
+  item,
+  defaultFocus = false,
+  onWatchLive,
+  onOpenDetail,
+}: SearchResultCardProps) {
+  const { channel: ch, badge, matchedProgramTitle } = item;
+  const isStrongMatch = badge === 'Exact Match' || badge === 'On Now' || badge === 'Channel Match';
+
+  return (
+    <div className="flex h-full flex-col overflow-hidden rounded-2xl border border-outline bg-surface-container transition-transform duration-150 hover:border-primary">
+      <button
+        type="button"
+        onClick={() => onWatchLive(ch)}
+        className="aspect-video w-full cursor-pointer text-left focus:outline-none focus-visible:ring-2 focus-visible:ring-primary"
+      >
+        <ChannelArtwork channel={ch} showLiveBadge showSourceBadge />
+      </button>
+      <div className="flex flex-1 flex-col justify-between gap-2.5 p-4">
+        <div className="flex flex-col gap-0.5">
+          <div className="flex items-center justify-between gap-2">
+            <span className="truncate font-label text-xs font-semibold text-primary tabular-nums">
+              CH {ch.number} · {ch.mainCategory}
+            </span>
+            <span
+              className={`shrink-0 font-label text-[11px] font-bold whitespace-nowrap ${
+                isStrongMatch ? 'text-accent-teal' : 'text-on-surface-variant'
+              }`}
+            >
+              {badge}
+            </span>
+          </div>
+          <span className="truncate font-headline text-lg font-semibold text-on-surface">
+            {ch.name}
+          </span>
+          <span className="truncate font-body text-xs text-on-surface-variant">
+            {matchedProgramTitle && matchedProgramTitle !== ch.currentShow
+              ? `Next: ${matchedProgramTitle}`
+              : ch.currentShow}
+          </span>
+        </div>
+        <div className="flex items-center gap-2 pt-1">
+          <button
+            type="button"
+            data-default-focus={defaultFocus ? 'true' : undefined}
+            onClick={() => onWatchLive(ch)}
+            className="inline-flex min-h-[40px] flex-1 cursor-pointer items-center justify-center gap-1.5 rounded-full bg-primary px-3.5 py-1.5 font-label text-xs font-semibold text-on-primary focus:outline-none focus-visible:ring-2 focus-visible:ring-primary"
+          >
+            <Play className="h-3.5 w-3.5 fill-current" aria-hidden="true" />
+            <span>Watch</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => onOpenDetail(ch.id)}
+            className="min-h-[40px] cursor-pointer rounded-full border border-outline bg-surface-container-low px-3.5 py-1.5 font-label text-xs font-semibold text-on-surface hover:border-primary focus:outline-none focus-visible:ring-2 focus-visible:ring-primary"
+          >
+            Guide
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
 
 export function SearchView({
   layout,
   liveChannels,
   query,
+  voiceSearchNonce = 0,
+  lastVoiceSource = 'manual',
   onQueryChange,
   onActivateVoiceSearch,
   onOpenDetail,
   onWatchLive,
 }: SearchViewProps) {
   const [activeFilter, setActiveFilter] = useState<(typeof SEARCH_FILTERS)[number]>('All');
+  const resultsSectionRef = useRef<HTMLElement | null>(null);
 
   const setQuery = (updater: string | ((prev: string) => string)) => {
     if (typeof updater === 'function') {
@@ -48,34 +127,49 @@ export function SearchView({
     }
   };
 
-  const channelById = useMemo(
-    () => new Map(liveChannels.map((ch) => [ch.id, ch])),
-    [liveChannels]
-  );
+  // Whenever an Alexa or Voice search fires from anywhere in the app,
+  // reset category filter to 'All' and focus the top result or top recommended alternative.
+  useEffect(() => {
+    if (voiceSearchNonce === 0) return;
+    setActiveFilter('All');
+    const raf = requestAnimationFrame(() => {
+      const container = resultsSectionRef.current;
+      if (!container) return;
+      const topBtn =
+        container.querySelector<HTMLElement>('[data-default-focus="true"]:not([disabled])') ??
+        container.querySelector<HTMLElement>('button:not([disabled])');
+      if (topBtn) {
+        if (layout.isTvMode) {
+          document.documentElement.classList.add('keyboard-nav');
+        }
+        topBtn.focus({ preventScroll: true });
+      }
+      window.scrollTo({ top: 0, behavior: layout.isTvMode ? 'auto' : 'smooth' });
+    });
+    return () => cancelAnimationFrame(raf);
+  }, [layout.isTvMode, voiceSearchNonce]);
 
-  const indexPayload = useMemo<SearchIndexItem[]>(
+  const searchOutcome = useMemo(
     () =>
-      liveChannels.slice(0, 1500).map((ch) => ({
-        id: ch.id,
-        title: ch.name,
-        filterKey: ch.category,
-        meta: `CH ${ch.number} · ${ch.category}${ch.sourceName ? ` · ${ch.sourceName}` : ''}`,
-        keywords: `${ch.name} ${ch.currentShow} ${ch.category} ${ch.groupTitle ?? ''} ${ch.sourceName ?? ''} ${ch.description}`,
-      })),
-    [liveChannels]
+      runSmartCatalogSearch(liveChannels, query, activeFilter, {
+        maxMatches: 36,
+        maxRecommendations: 18,
+      }),
+    [activeFilter, liveChannels, query]
   );
 
-  // Off-main-thread Web Worker search with 65ms debounce
-  const { matchedIds, isFiltering } = useCatalogSearch(indexPayload, query, activeFilter);
+  const hasQuery = query.trim().length > 0;
+  const primaryMatches = searchOutcome.matches;
+  const recommendations = searchOutcome.recommendations;
+  const showVoiceBadge = hasQuery && voiceSearchNonce > 0 && lastVoiceSource !== 'manual';
 
-  const results = useMemo(
-    () =>
-      matchedIds
-        .slice(0, 48)
-        .map((id) => channelById.get(id))
-        .filter((item): item is LiveChannel => Boolean(item)),
-    [channelById, matchedIds]
-  );
+  const headingLabel = !hasQuery
+    ? 'Top Live Channels'
+    : primaryMatches.length > 0
+      ? searchOutcome.matchMode === 'closest'
+        ? `Closest Matches for "${query.trim()}"`
+        : `Results for "${query.trim()}"`
+      : `Closest Matches for "${query.trim()}"`;
 
   return (
     <div className="flex flex-1 min-w-0 flex-col gap-7">
@@ -89,10 +183,10 @@ export function SearchView({
             />
             <input
               type="text"
-              data-default-focus={!layout.isTvMode && !query.trim() ? 'true' : undefined}
+              data-default-focus={!layout.isTvMode && !hasQuery ? 'true' : undefined}
               value={query}
               onChange={(e) => setQuery(e.target.value)}
-              placeholder="Search live channels, shows, or providers..."
+              placeholder="Search live channels, shows, genres, or providers..."
               aria-label="Search live channels"
               className="w-full rounded-full border border-outline bg-surface-container py-3.5 pr-6 pl-14 font-body text-[18px] text-on-surface placeholder:text-on-surface-variant focus:border-primary focus:outline-none focus:ring-2 focus:ring-primary sm:text-[19px]"
             />
@@ -135,7 +229,7 @@ export function SearchView({
         </div>
       </section>
 
-      {/* Main Split: D-Pad Keyboard (TV/Non-Touch) + Results Grid */}
+      {/* Main Split: D-Pad Keyboard (TV/Non-Touch) + Results & Recommended Alternatives */}
       <div className="grid grid-cols-1 items-start gap-8 lg:grid-cols-12">
         {(layout.isTvMode || !layout.isTouchDevice) && (
           <section
@@ -161,7 +255,9 @@ export function SearchView({
                   key={letter}
                   type="button"
                   data-default-focus={
-                    layout.isTvMode && idx === 0 && (!query.trim() || results.length === 0)
+                    layout.isTvMode &&
+                    idx === 0 &&
+                    (!hasQuery || (primaryMatches.length === 0 && recommendations.length === 0))
                       ? 'true'
                       : undefined
                   }
@@ -229,95 +325,130 @@ export function SearchView({
           </div>
         )}
 
-        {/* Live Channel Results Grid */}
+        {/* Live Channel Results + Recommended Alternatives & Similar Shows */}
         <section
+          ref={resultsSectionRef}
           aria-labelledby="results-heading"
-          className={`flex flex-col gap-5 ${
+          className={`flex flex-col gap-8 ${
             layout.isTvMode || !layout.isTouchDevice ? 'lg:col-span-8' : 'lg:col-span-12'
           }`}
         >
-          <div className="flex items-center justify-between gap-4">
-            <h1
-              id="results-heading"
-              className="font-headline text-[24px] font-bold text-on-surface lg:text-[30px]"
-            >
-              {query.trim() ? `Results for "${query.trim()}"` : 'Top Live Channels'}
-            </h1>
-            <span className="font-body text-sm font-medium text-on-surface-variant tabular-nums sm:text-base">
-              {isFiltering
-                ? 'Searching...'
-                : `${matchedIds.length} ${matchedIds.length === 1 ? 'channel' : 'channels'}`}
-            </span>
-          </div>
-
-          {results.length === 0 ? (
-            <div className="flex flex-col items-center gap-4 rounded-2xl border border-outline bg-surface-container p-10 text-center">
-              <p className="font-body text-lg text-on-surface-variant">
-                No matching live channels found. Try clearing your filter or search query.
-              </p>
-              <button
-                type="button"
-                onClick={() => {
-                  setQuery('');
-                  setActiveFilter('All');
-                }}
-                className="min-h-[48px] cursor-pointer rounded-full bg-primary px-6 py-2.5 font-label text-base font-semibold text-on-primary focus:outline-none focus-visible:ring-2 focus-visible:ring-primary"
-              >
-                Reset Search
-              </button>
-            </div>
-          ) : (
-            <div
-              className="grid items-stretch gap-5"
-              style={{
-                gridTemplateColumns: `repeat(${Math.max(1, Math.min(layout.cardColumns, 3))}, minmax(0, 1fr))`,
-              }}
-            >
-              {results.map((ch, idx) => (
-                <div
-                  key={ch.id}
-                  className="flex h-full flex-col overflow-hidden rounded-2xl border border-outline bg-surface-container transition-transform duration-150 hover:border-primary"
+          {/* Tier 1: Exact Matches or Closest Matches */}
+          <div className="flex flex-col gap-5">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="flex flex-wrap items-center gap-3">
+                <h1
+                  id="results-heading"
+                  className="font-headline text-[24px] font-bold text-on-surface lg:text-[30px]"
                 >
+                  {headingLabel}
+                </h1>
+                {showVoiceBadge && (
+                  <span className="inline-flex items-center gap-1.5 rounded-full border border-primary/50 bg-primary/15 px-3 py-1 font-label text-xs font-bold text-primary">
+                    <Mic className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>{lastVoiceSource === 'alexa' ? 'Alexa Search' : 'Voice Search'}</span>
+                  </span>
+                )}
+              </div>
+              <span className="font-body text-sm font-medium text-on-surface-variant tabular-nums sm:text-base">
+                {primaryMatches.length > 0
+                  ? `${primaryMatches.length} ${primaryMatches.length === 1 ? 'match' : 'matches'}`
+                  : recommendations.length > 0
+                    ? `${recommendations.length} alternatives`
+                    : '0 channels'}
+              </span>
+            </div>
+
+            {primaryMatches.length === 0 ? (
+              <div className="flex flex-col items-start justify-between gap-4 rounded-2xl border border-outline bg-surface-container p-6 sm:flex-row sm:items-center">
+                <div className="flex flex-col gap-1">
+                  <span className="font-headline text-lg font-semibold text-on-surface">
+                    No exact live channel match for &ldquo;{query.trim()}&rdquo;
+                  </span>
+                  <p className="font-body text-sm text-on-surface-variant">
+                    {recommendations.length > 0
+                      ? 'Explore the closest recommended alternatives and similar shows airing live below.'
+                      : 'Try speaking a genre, show, or channel name with Alexa, or reset your filter.'}
+                  </p>
+                </div>
+                <div className="flex flex-wrap items-center gap-2.5">
                   <button
                     type="button"
-                    onClick={() => onWatchLive(ch)}
-                    className="aspect-video w-full cursor-pointer text-left focus:outline-none focus-visible:ring-2 focus-visible:ring-primary"
+                    onClick={onActivateVoiceSearch}
+                    className="inline-flex min-h-[44px] cursor-pointer items-center gap-2 rounded-full bg-primary px-5 py-2 font-label text-sm font-semibold text-on-primary focus:outline-none whitespace-nowrap"
                   >
-                    <ChannelArtwork channel={ch} showLiveBadge showSourceBadge />
+                    <Mic className="h-4 w-4" aria-hidden="true" />
+                    <span>Try Voice Again</span>
                   </button>
-                  <div className="flex flex-1 flex-col justify-between gap-2.5 p-4">
-                    <div className="flex flex-col gap-0.5">
-                      <span className="font-label text-xs font-semibold text-primary tabular-nums">
-                        CH {ch.number} · {ch.category}
-                      </span>
-                      <span className="truncate font-headline text-lg font-semibold text-on-surface">
-                        {ch.name}
-                      </span>
-                      <span className="truncate font-body text-xs text-on-surface-variant">
-                        {ch.currentShow}
-                      </span>
-                    </div>
-                    <div className="flex items-center gap-2 pt-1">
-                      <button
-                        type="button"
-                        data-default-focus={query.trim().length > 0 && idx === 0 ? 'true' : undefined}
-                        onClick={() => onWatchLive(ch)}
-                        className="inline-flex min-h-[40px] flex-1 cursor-pointer items-center justify-center gap-1.5 rounded-full bg-primary px-3.5 py-1.5 font-label text-xs font-semibold text-on-primary focus:outline-none focus-visible:ring-2 focus-visible:ring-primary"
-                      >
-                        <Play className="h-3.5 w-3.5 fill-current" aria-hidden="true" />
-                        <span>Watch</span>
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => onOpenDetail(ch.id)}
-                        className="min-h-[40px] cursor-pointer rounded-full border border-outline bg-surface-container-low px-3.5 py-1.5 font-label text-xs font-semibold text-on-surface hover:border-primary focus:outline-none focus-visible:ring-2 focus-visible:ring-primary"
-                      >
-                        Guide
-                      </button>
-                    </div>
-                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setQuery('');
+                      setActiveFilter('All');
+                    }}
+                    className="min-h-[44px] cursor-pointer rounded-full border border-outline bg-surface-container-low px-5 py-2 font-label text-sm font-semibold text-on-surface hover:border-primary focus:outline-none whitespace-nowrap"
+                  >
+                    Reset Search
+                  </button>
                 </div>
-              ))}
+              </div>
+            ) : (
+              <div
+                className="grid items-stretch gap-5"
+                style={{
+                  gridTemplateColumns: `repeat(${Math.max(1, Math.min(layout.cardColumns, 3))}, minmax(0, 1fr))`,
+                }}
+              >
+                {primaryMatches.map((item, idx) => (
+                  <SearchResultCard
+                    key={item.channel.id}
+                    item={item}
+                    defaultFocus={hasQuery && idx === 0}
+                    onWatchLive={onWatchLive}
+                    onOpenDetail={onOpenDetail}
+                  />
+                ))}
+              </div>
+            )}
+          </div>
+
+          {/* Tier 2: Recommended Alternatives & Similar Shows (Always shown for voice/text queries) */}
+          {hasQuery && recommendations.length > 0 && (
+            <div
+              aria-labelledby="recommended-alternatives-heading"
+              className="flex flex-col gap-5 border-t border-outline/70 pt-6"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div className="flex items-center gap-2.5">
+                  <Sparkles className="h-5 w-5 text-primary" aria-hidden="true" />
+                  <h2
+                    id="recommended-alternatives-heading"
+                    className="font-headline text-[20px] font-bold text-on-surface lg:text-[24px]"
+                  >
+                    {searchOutcome.recommendationHeading}
+                  </h2>
+                </div>
+                <span className="font-body text-xs font-medium text-on-surface-variant tabular-nums sm:text-sm">
+                  {recommendations.length} similar picks airing now
+                </span>
+              </div>
+
+              <div
+                className="grid items-stretch gap-5"
+                style={{
+                  gridTemplateColumns: `repeat(${Math.max(1, Math.min(layout.cardColumns, 3))}, minmax(0, 1fr))`,
+                }}
+              >
+                {recommendations.map((item, idx) => (
+                  <SearchResultCard
+                    key={item.channel.id}
+                    item={item}
+                    defaultFocus={primaryMatches.length === 0 && idx === 0}
+                    onWatchLive={onWatchLive}
+                    onOpenDetail={onOpenDetail}
+                  />
+                ))}
+              </div>
             </div>
           )}
         </section>

@@ -1,5 +1,6 @@
 package tv.breezy.app;
 
+import android.Manifest;
 import android.app.ActivityManager;
 import android.app.PendingIntent;
 import android.app.PictureInPictureParams;
@@ -23,7 +24,9 @@ import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.provider.Settings;
+import android.speech.RecognitionListener;
 import android.speech.RecognizerIntent;
+import android.speech.SpeechRecognizer;
 import android.util.DisplayMetrics;
 import android.util.Rational;
 import android.view.KeyEvent;
@@ -36,6 +39,8 @@ import android.webkit.WebResourceResponse;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import androidx.activity.OnBackPressedCallback;
+import androidx.core.app.ActivityCompat;
+import androidx.core.content.ContextCompat;
 import androidx.core.graphics.Insets;
 import androidx.core.view.ViewCompat;
 import androidx.core.view.WindowCompat;
@@ -76,6 +81,7 @@ import org.json.JSONObject;
  */
 public class MainActivity extends BridgeActivity {
     private static final int VOICE_SEARCH_REQUEST_CODE = 4201;
+    private static final int RECORD_AUDIO_PERMISSION_REQUEST_CODE = 4202;
     private static final String ACTION_PIP_TOGGLE = "tv.breezy.app.PIP_TOGGLE";
     private static final String ACTION_PIP_CLOSE = "tv.breezy.app.PIP_CLOSE";
     private static final String NATIVE_PROXY_PATH = "/__native_proxy";
@@ -87,9 +93,10 @@ public class MainActivity extends BridgeActivity {
         Pattern.CASE_INSENSITIVE
     );
 
-    private String pendingVoiceQuery = null;
-    private boolean pendingVoiceAutoPlay = false;
+    private volatile boolean isActivityInForeground = false;
     private volatile boolean isPlaybackActive = false;
+    private SpeechRecognizer inAppSpeechRecognizer = null;
+    private boolean pendingVoiceStartAfterPermission = false;
     private boolean receiversRegistered = false;
     private boolean tvWebViewConfigured = false;
     private boolean mediaWebViewConfigured = false;
@@ -133,7 +140,6 @@ public class MainActivity extends BridgeActivity {
                 }
             }
         );
-        handleSearchIntent(getIntent());
         enforceDiskCacheCapAsync();
     }
 
@@ -141,14 +147,55 @@ public class MainActivity extends BridgeActivity {
     public void onStart() {
         super.onStart();
         attachFireRemoteBridge();
-        flushPendingVoiceQuery();
         requestCurrentInsetsDispatch();
     }
 
     @Override
+    public void onResume() {
+        super.onResume();
+        isActivityInForeground = true;
+        if (
+            pendingVoiceStartAfterPermission &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) ==
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            pendingVoiceStartAfterPermission = false;
+            startInAppSpeechRecognizerNow();
+        }
+    }
+
+    @Override
+    public void onPause() {
+        isActivityInForeground = false;
+        stopInAppSpeechRecognizer();
+        super.onPause();
+    }
+
+    @Override
+    public void onStop() {
+        isActivityInForeground = false;
+        pendingVoiceStartAfterPermission = false;
+        stopInAppSpeechRecognizer();
+        super.onStop();
+    }
+
+    @Override
     public void onDestroy() {
+        isActivityInForeground = false;
+        stopInAppSpeechRecognizer();
         unregisterMediaReceivers();
         super.onDestroy();
+    }
+
+    @Override
+    public boolean onSearchRequested() {
+        // Keep Alexa / Search button strictly inside Breezy TV while in the foreground.
+        // Once the user exits Breezy TV, this Activity is no longer active so Fire OS Alexa works untouched.
+        if (isActivityInForeground) {
+            dispatchRemoteActionToWeb("VOICE_SEARCH", false);
+            return true;
+        }
+        return false;
     }
 
     @Override
@@ -161,7 +208,9 @@ public class MainActivity extends BridgeActivity {
     protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
         setIntent(intent);
-        handleSearchIntent(intent);
+        if (isActivityInForeground) {
+            handleInAppSearchIntent(intent);
+        }
     }
 
     @Override
@@ -773,62 +822,242 @@ public class MainActivity extends BridgeActivity {
         }
     }
 
-    private void handleSearchIntent(Intent intent) {
-        if (intent == null) return;
+    /**
+     * Handles ONLY local in-app Intent.ACTION_SEARCH requests while Breezy TV is active in the foreground.
+     * Never intercepts external global Fire TV Alexa searches when the user is outside Breezy TV.
+     */
+    private void handleInAppSearchIntent(Intent intent) {
+        if (!isActivityInForeground || intent == null) return;
         String action = intent.getAction();
-        if (action == null) return;
-
-        boolean isSearch =
-            Intent.ACTION_SEARCH.equals(action) ||
-            "android.media.action.MEDIA_PLAY_FROM_SEARCH".equals(action) ||
-            "com.amazon.device.REQUEST_SEARCH".equals(action);
-
-        if (!isSearch) return;
+        if (!Intent.ACTION_SEARCH.equals(action)) return;
 
         String query = intent.getStringExtra(SearchManager.QUERY);
+        if (query == null || query.trim().isEmpty()) {
+            query = intent.getStringExtra(SearchManager.USER_QUERY);
+        }
         if (query == null || query.trim().isEmpty()) {
             query = intent.getStringExtra("query");
         }
         if (query == null || query.trim().isEmpty()) return;
 
-        boolean autoPlay = "android.media.action.MEDIA_PLAY_FROM_SEARCH".equals(action);
-        pendingVoiceQuery = query.trim();
-        pendingVoiceAutoPlay = autoPlay;
-        flushPendingVoiceQuery();
+        dispatchVoiceResultToWeb(query.trim(), false);
     }
 
-    private void flushPendingVoiceQuery() {
-        if (pendingVoiceQuery == null || this.bridge == null) return;
-        WebView webView = this.bridge.getWebView();
-        if (webView == null) return;
-
-        final String q = pendingVoiceQuery;
-        final boolean autoPlay = pendingVoiceAutoPlay;
-        pendingVoiceQuery = null;
-        pendingVoiceAutoPlay = false;
-
-        webView.postDelayed(() -> dispatchVoiceResultToWeb(q, autoPlay), 350);
-    }
-
+    /**
+     * Starts an in-process Android SpeechRecognizer inside Breezy TV so spoken queries
+     * stay 100% inside the app (never launching Fire TV's external Alexa search results overlay).
+     */
     private void launchNativeVoiceRecognizer() {
         runOnUiThread(() -> {
+            if (!isActivityInForeground) return;
+
+            if (
+                ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) !=
+                PackageManager.PERMISSION_GRANTED
+            ) {
+                pendingVoiceStartAfterPermission = true;
+                ActivityCompat.requestPermissions(
+                    this,
+                    new String[] { Manifest.permission.RECORD_AUDIO },
+                    RECORD_AUDIO_PERMISSION_REQUEST_CODE
+                );
+                return;
+            }
+
+            startInAppSpeechRecognizerNow();
+        });
+    }
+
+    private void startInAppSpeechRecognizerNow() {
+        if (!isActivityInForeground) return;
+        stopInAppSpeechRecognizer();
+
+        // Primary path: in-app SpeechRecognizer captures microphone audio inside Breezy TV
+        // with live partial transcripts and zero external Fire OS overlay.
+        if (SpeechRecognizer.isRecognitionAvailable(this)) {
             try {
+                SpeechRecognizer recognizer = SpeechRecognizer.createSpeechRecognizer(this);
+                inAppSpeechRecognizer = recognizer;
+                recognizer.setRecognitionListener(
+                    new RecognitionListener() {
+                        @Override
+                        public void onReadyForSpeech(Bundle params) {
+                            // Modal already displays active listening state
+                        }
+
+                        @Override
+                        public void onBeginningOfSpeech() {
+                            // Live speech started
+                        }
+
+                        @Override
+                        public void onRmsChanged(float rmsdB) {
+                            // Unused
+                        }
+
+                        @Override
+                        public void onBufferReceived(byte[] buffer) {
+                            // Unused
+                        }
+
+                        @Override
+                        public void onEndOfSpeech() {
+                            // Speech ended, awaiting final transcript
+                        }
+
+                        @Override
+                        public void onError(int error) {
+                            if (inAppSpeechRecognizer != recognizer) return;
+                            stopInAppSpeechRecognizer();
+                            if (!isActivityInForeground) return;
+                            if (error == SpeechRecognizer.ERROR_CLIENT) return;
+                            String msg;
+                            if (
+                                error == SpeechRecognizer.ERROR_NO_MATCH ||
+                                error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT
+                            ) {
+                                msg =
+                                    "No speech detected. Speak clearly into your Fire TV remote or choose a quick search below.";
+                            } else if (error == SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS) {
+                                msg =
+                                    "Microphone permission is required for in-app voice search. Allow it in Fire TV Settings → Applications → Breezy TV.";
+                            } else {
+                                msg =
+                                    "In-app voice listening paused. Press Listen Again or pick a quick search below.";
+                            }
+                            dispatchVoiceErrorToWeb(msg);
+                        }
+
+                        @Override
+                        public void onResults(Bundle results) {
+                            stopInAppSpeechRecognizer();
+                            if (!isActivityInForeground || results == null) return;
+                            ArrayList<String> matches = results.getStringArrayList(
+                                SpeechRecognizer.RESULTS_RECOGNITION
+                            );
+                            if (matches != null && !matches.isEmpty() && matches.get(0) != null) {
+                                String spoken = matches.get(0).trim();
+                                if (!spoken.isEmpty()) {
+                                    dispatchVoiceResultToWeb(spoken, false);
+                                    return;
+                                }
+                            }
+                            dispatchVoiceErrorToWeb(
+                                "No speech recognized. Press Listen Again or pick a quick search below."
+                            );
+                        }
+
+                        @Override
+                        public void onPartialResults(Bundle partialResults) {
+                            if (!isActivityInForeground || partialResults == null) return;
+                            ArrayList<String> partial = partialResults.getStringArrayList(
+                                SpeechRecognizer.RESULTS_RECOGNITION
+                            );
+                            if (partial != null && !partial.isEmpty() && partial.get(0) != null) {
+                                String text = partial.get(0).trim();
+                                if (!text.isEmpty()) {
+                                    dispatchVoiceInterimToWeb(text);
+                                }
+                            }
+                        }
+
+                        @Override
+                        public void onEvent(int eventType, Bundle params) {
+                            // Unused
+                        }
+                    }
+                );
+
                 Intent intent = new Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH);
                 intent.putExtra(
                     RecognizerIntent.EXTRA_LANGUAGE_MODEL,
                     RecognizerIntent.LANGUAGE_MODEL_FREE_FORM
                 );
-                intent.putExtra(
-                    RecognizerIntent.EXTRA_PROMPT,
-                    "Speak a channel, movie, or command for Breezy TV"
-                );
+                intent.putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, getPackageName());
+                intent.putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true);
+                intent.putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 3);
+                intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE, Locale.getDefault().toLanguageTag());
+                recognizer.startListening(intent);
+                return;
+            } catch (Exception ignored) {
+                stopInAppSpeechRecognizer();
+            }
+        }
+
+        // Secondary fallback if Fire OS build does not expose RecognitionService:
+        // Only invoke ACTION_RECOGNIZE_SPEECH if an on-device voice recognizer exists,
+        // returning the transcript strictly back to Breezy TV's in-app search results.
+        try {
+            Intent intent = new Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH);
+            intent.putExtra(
+                RecognizerIntent.EXTRA_LANGUAGE_MODEL,
+                RecognizerIntent.LANGUAGE_MODEL_FREE_FORM
+            );
+            intent.putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, getPackageName());
+            intent.putExtra(
+                RecognizerIntent.EXTRA_PROMPT,
+                "Speak to search inside Breezy TV"
+            );
+            if (getPackageManager().resolveActivity(intent, 0) != null) {
                 startActivityForResult(intent, VOICE_SEARCH_REQUEST_CODE);
-            } catch (Exception ex) {
+                return;
+            }
+        } catch (Exception ignored) {
+            // Fall through to clean in-app prompt
+        }
+
+        dispatchVoiceErrorToWeb(
+            "On-device voice recognizer is unavailable on this Fire OS build. Pick a quick search below or press Back to type."
+        );
+    }
+
+    private void stopInAppSpeechRecognizer() {
+        SpeechRecognizer active = inAppSpeechRecognizer;
+        inAppSpeechRecognizer = null;
+        if (active != null) {
+            try {
+                active.cancel();
+            } catch (Exception ignored) {
+                // Ignore
+            }
+            try {
+                active.destroy();
+            } catch (Exception ignored) {
+                // Ignore
+            }
+        }
+    }
+
+    @Override
+    public void onRequestPermissionsResult(
+        int requestCode,
+        String[] permissions,
+        int[] grantResults
+    ) {
+        if (requestCode == RECORD_AUDIO_PERMISSION_REQUEST_CODE) {
+            boolean granted =
+                grantResults != null &&
+                grantResults.length > 0 &&
+                grantResults[0] == PackageManager.PERMISSION_GRANTED;
+            boolean shouldStart = pendingVoiceStartAfterPermission;
+            if (granted && shouldStart) {
+                if (isActivityInForeground) {
+                    pendingVoiceStartAfterPermission = false;
+                    startInAppSpeechRecognizerNow();
+                } else {
+                    // Android delivers onRequestPermissionsResult right before onResume();
+                    // keep pending flag true so onResume() starts listening immediately.
+                    pendingVoiceStartAfterPermission = true;
+                }
+            } else if (!granted) {
+                pendingVoiceStartAfterPermission = false;
                 dispatchVoiceErrorToWeb(
-                    "Voice recognizer is unavailable on this device. Use the on-screen commands or keyboard."
+                    "Microphone permission was denied. Allow mic access in Fire TV Settings → Applications → Breezy TV → Permissions."
                 );
             }
-        });
+            return;
+        }
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults);
     }
 
     @Override
@@ -843,7 +1072,7 @@ public class MainActivity extends BridgeActivity {
                     return;
                 }
             }
-            dispatchVoiceErrorToWeb("No speech recognized. Hold the Voice button and try again.");
+            dispatchVoiceErrorToWeb("No speech recognized. Try again or pick a quick search below.");
             return;
         }
         super.onActivityResult(requestCode, resultCode, data);
@@ -880,6 +1109,17 @@ public class MainActivity extends BridgeActivity {
         String js =
             "window.dispatchEvent(new CustomEvent('breezy-pip-action', { detail: { action: " +
             JSONObject.quote(action) +
+            " } }));";
+        webView.post(() -> webView.evaluateJavascript(js, null));
+    }
+
+    private void dispatchVoiceInterimToWeb(String interimText) {
+        if (this.bridge == null || interimText == null || interimText.isEmpty()) return;
+        WebView webView = this.bridge.getWebView();
+        if (webView == null) return;
+        String js =
+            "window.dispatchEvent(new CustomEvent('breezy-voice-result', { detail: { interim: " +
+            JSONObject.quote(interimText) +
             " } }));";
         webView.post(() -> webView.evaluateJavascript(js, null));
     }
@@ -1000,6 +1240,10 @@ public class MainActivity extends BridgeActivity {
     public boolean dispatchKeyEvent(KeyEvent event) {
         String mappedAction = mapFireKeyCodeToAction(event.getKeyCode());
         if (mappedAction != null) {
+            // Only capture Voice/Alexa button while Breezy TV is active in the foreground.
+            if ("VOICE_SEARCH".equals(mappedAction) && !isActivityInForeground) {
+                return super.dispatchKeyEvent(event);
+            }
             if (event.getAction() == KeyEvent.ACTION_DOWN) {
                 dispatchRemoteActionToWeb(mappedAction, event.getRepeatCount() > 0);
                 return true;
@@ -1016,6 +1260,11 @@ public class MainActivity extends BridgeActivity {
         @JavascriptInterface
         public void startVoiceSearch() {
             launchNativeVoiceRecognizer();
+        }
+
+        @JavascriptInterface
+        public void stopVoiceSearch() {
+            runOnUiThread(MainActivity.this::stopInAppSpeechRecognizer);
         }
 
         @JavascriptInterface
@@ -1126,8 +1375,18 @@ public class MainActivity extends BridgeActivity {
         }
 
         @JavascriptInterface
+        public String consumePendingVoiceQuery() {
+            // External cold-launch Alexa searches belong to Fire TV natively and are never hijacked.
+            return "";
+        }
+
+        @JavascriptInterface
         public void exitApp() {
-            runOnUiThread(MainActivity.this::finish);
+            runOnUiThread(() -> {
+                isActivityInForeground = false;
+                stopInAppSpeechRecognizer();
+                MainActivity.this.finish();
+            });
         }
     }
 

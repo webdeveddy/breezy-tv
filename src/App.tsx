@@ -36,6 +36,7 @@ import {
   type SourceRegistryConfig,
 } from './services/sourceRegistry';
 import type { ParsedM3uEntry } from './services/m3uParser';
+import { runSmartCatalogSearch } from './services/smartSearchEngine';
 import {
   MobileBottomNav,
   MobileTopBar,
@@ -50,6 +51,7 @@ import { ErrorBoundary } from './components/ErrorBoundary';
 import {
   mapKeyboardEventToFireAction,
   parseVoiceCommand,
+  stopNativeFireVoiceSearch,
   type FireRemoteAction,
 } from './services/fireTvRemote';
 import {
@@ -144,6 +146,8 @@ export default function App() {
   const [showSplash, setShowSplash] = useState<boolean>(true);
   const [voiceModalOpen, setVoiceModalOpen] = useState<boolean>(false);
   const [searchQuery, setSearchQuery] = useState<string>('');
+  const [voiceSearchNonce, setVoiceSearchNonce] = useState<number>(0);
+  const [lastVoiceSource, setLastVoiceSource] = useState<'alexa' | 'voice' | 'manual'>('manual');
 
   // Verified live sources & XMLTV EPG state
   const [sourceConfig, setSourceConfig] = useState<SourceRegistryConfig>(loadRegistryConfig);
@@ -811,8 +815,37 @@ export default function App() {
     setVoiceModalOpen(true);
   }, []);
 
+  const openVoiceSearchResults = useCallback(
+    (queryText: string, source: 'alexa' | 'voice') => {
+      const cleaned = queryText.trim();
+      if (!cleaned) return;
+      setShowSplash(false);
+      if (playerSession) setPlayerSession(null);
+      setSearchQuery(cleaned);
+      setLastVoiceSource(source);
+      setVoiceSearchNonce((n) => n + 1);
+      setPreviousRoute('search');
+      setRoute('search');
+      window.scrollTo({ top: 0, behavior: layout.isTvMode ? 'auto' : 'smooth' });
+
+      const preview = runSmartCatalogSearch(liveChannels, cleaned, 'All', {
+        maxMatches: 12,
+        maxRecommendations: 6,
+      });
+      const label = source === 'alexa' ? 'Alexa Search' : 'Voice Search';
+      if (preview.matches.length > 0 && preview.matchMode === 'direct') {
+        showToast(
+          `${label}: "${cleaned}" — ${preview.matches.length}+ matches & similar shows`
+        );
+      } else {
+        showToast(`${label}: "${cleaned}" — closest matches & recommended alternatives`);
+      }
+    },
+    [layout.isTvMode, liveChannels, playerSession, showToast]
+  );
+
   const executeVoiceTranscript = useCallback(
-    (transcript: string) => {
+    (transcript: string, source: 'alexa' | 'voice' = 'voice') => {
       setVoiceModalOpen(false);
       const intent = parseVoiceCommand(transcript);
 
@@ -836,60 +869,49 @@ export default function App() {
       }
 
       if (intent.type === 'navigate') {
+        setShowSplash(false);
         if (playerSession) setPlayerSession(null);
         if (intent.route === 'settings' && intent.settingsTab) {
           setSettingsTab(intent.settingsTab);
         }
         setPreviousRoute(intent.route);
         setRoute(intent.route);
-        window.scrollTo({ top: 0, behavior: 'smooth' });
+        window.scrollTo({ top: 0, behavior: layout.isTvMode ? 'auto' : 'smooth' });
         showToast(`Voice: Opened ${intent.route === 'live' ? 'Live TV' : intent.route}`);
         return;
       }
 
-      if (intent.type === 'play_query') {
-        const needle = intent.query.toLowerCase();
-        const matchedChannel = liveChannels.find(
-          (ch) =>
-            ch.name.toLowerCase().includes(needle) ||
-            ch.currentShow.toLowerCase().includes(needle) ||
-            ch.category.toLowerCase().includes(needle) ||
-            (ch.sourceName?.toLowerCase().includes(needle) ?? false) ||
-            (ch.groupTitle?.toLowerCase().includes(needle) ?? false)
-        );
-        if (matchedChannel) {
-          handleWatchLive(matchedChannel);
-          showToast(`Watching ${matchedChannel.name}`);
-          return;
-        }
-        if (playerSession) setPlayerSession(null);
-        setSearchQuery(intent.query);
-        setPreviousRoute('search');
-        setRoute('search');
-        showToast(`Searching for "${intent.query}"`);
-        return;
-      }
-
-      if (playerSession) setPlayerSession(null);
-      setSearchQuery(intent.query);
-      setPreviousRoute('search');
-      setRoute('search');
-      showToast(`Voice Search: "${intent.query}"`);
+      // Any content query (both play_query and search_query) always brings up ranked
+      // search results / closest matches followed by recommended alternatives & similar shows.
+      openVoiceSearchResults(intent.query, source);
     },
-    [handleSetSleepTimer, handleWatchLive, liveChannels, playerSession, showToast]
+    [handleSetSleepTimer, layout.isTvMode, openVoiceSearchResults, playerSession, showToast]
   );
 
-  // Listen for direct Alexa / Fire OS Search Intents delivered from native MainActivity
+  // Listen for in-app voice search results delivered while Breezy TV is active in the foreground.
+  // Never hijack external Fire TV Alexa searches when the user exits or backgrounds Breezy TV.
   useEffect(() => {
-    const onDirectAlexaIntent = (evt: Event) => {
-      if (voiceModalOpen) return;
-      const detail = (evt as CustomEvent<{ query?: string; autoPlay?: boolean }>).detail;
+    const onInAppVoiceResult = (evt: Event) => {
+      if (voiceModalOpen || document.visibilityState !== 'visible') return;
+      const detail = (evt as CustomEvent<{ query?: string; interim?: string }>).detail;
       if (!detail?.query) return;
-      const phrase = detail.autoPlay ? `Play ${detail.query}` : detail.query;
-      executeVoiceTranscript(phrase);
+      executeVoiceTranscript(detail.query, 'alexa');
     };
-    window.addEventListener('breezy-voice-result', onDirectAlexaIntent);
-    return () => window.removeEventListener('breezy-voice-result', onDirectAlexaIntent);
+
+    const onVisibilityChange = () => {
+      if (document.hidden) {
+        stopNativeFireVoiceSearch();
+        setVoiceModalOpen(false);
+      }
+    };
+
+    window.addEventListener('breezy-voice-result', onInAppVoiceResult);
+    document.addEventListener('visibilitychange', onVisibilityChange);
+
+    return () => {
+      window.removeEventListener('breezy-voice-result', onInAppVoiceResult);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+    };
   }, [executeVoiceTranscript, voiceModalOpen]);
 
   // Global Fire TV Remote Mapping (D-Pad, Select, Back, Menu, Guide, Play/Pause, RW/FF, CH+/CH-, Alexa Voice)
@@ -1262,7 +1284,12 @@ export default function App() {
                   layout={layout}
                   liveChannels={liveChannels}
                   query={searchQuery}
-                  onQueryChange={setSearchQuery}
+                  voiceSearchNonce={voiceSearchNonce}
+                  lastVoiceSource={lastVoiceSource}
+                  onQueryChange={(next) => {
+                    setLastVoiceSource('manual');
+                    setSearchQuery(next);
+                  }}
                   onActivateVoiceSearch={handleActivateVoiceSearch}
                   onOpenDetail={handleOpenDetail}
                   onWatchLive={handleWatchLive}

@@ -3,6 +3,7 @@ import { Mic, MicOff, Sparkles, X } from 'lucide-react';
 import {
   hasNativeFireVoiceBridge,
   isWebSpeechAvailable,
+  stopNativeFireVoiceSearch,
   triggerNativeFireVoiceSearch,
   type FireRemoteAction,
   type SpeechRecognitionLike,
@@ -17,11 +18,11 @@ interface VoiceSearchModalProps {
 }
 
 const EXAMPLE_COMMANDS = [
-  'Watch Pluto TV',
-  'Watch News',
-  'Open Live TV',
-  'Search Sports',
-  'Check for Updates',
+  'Action Movies',
+  'Live Sports',
+  'News',
+  'Cooking Shows',
+  'Kids Cartoons',
 ] as const;
 
 /**
@@ -144,10 +145,16 @@ export function VoiceSearchModal({
     if (!voiceMicEnabled) return;
     startListening();
 
-    // Listen for native Firestick RecognizerIntent voice results
+    // Listen for native in-app Firestick SpeechRecognizer voice results (live interim + final)
     const onNativeVoice = (e: Event) => {
-      const detail = (e as CustomEvent<{ query?: string; error?: string }>).detail;
-      if (detail?.query) {
+      const detail = (
+        e as CustomEvent<{ query?: string; interim?: string; error?: string }>
+      ).detail;
+      if (detail?.interim && !submittedRef.current) {
+        setStatus('listening');
+        setErrorText(null);
+        setTranscript(detail.interim);
+      } else if (detail?.query) {
         commitTranscript(detail.query);
       } else if (detail?.error) {
         setStatus('error');
@@ -158,6 +165,7 @@ export function VoiceSearchModal({
     window.addEventListener('breezy-voice-result', onNativeVoice);
     return () => {
       window.removeEventListener('breezy-voice-result', onNativeVoice);
+      stopNativeFireVoiceSearch();
       try {
         recognitionRef.current?.abort();
       } catch {
@@ -255,7 +263,7 @@ export function VoiceSearchModal({
         <div className="flex items-center gap-3">
           <BreezyBrandMark size="sm" />
           <span className="font-headline text-xl font-bold text-on-surface">
-            Alexa &amp; Voice Remote Search
+            In-App Voice Search
           </span>
         </div>
 
@@ -297,14 +305,14 @@ export function VoiceSearchModal({
           </h2>
           <p className="font-body text-sm text-on-surface-variant">
             {status === 'disabled'
-              ? 'Enable Voice Search Microphone under Settings → General to use Alexa & remote voice commands.'
+              ? 'Enable Voice Search Microphone under Settings → General to use in-app voice search.'
               : errorText
                 ? errorText
                 : nativeAvailable
-                  ? 'Connected to Amazon Fire TV Voice Remote & Alexa Speech Recognizer'
+                  ? 'Results stay inside Breezy TV only — shows matches & similar shows without leaving the app.'
                   : webAvailable
-                    ? 'Speak a channel, movie, series, or command (e.g., "Play News" or "Open Live TV")'
-                    : 'Select a quick voice command below or press Back to type.'}
+                    ? 'Speak any channel, show, movie genre, or command — results stay strictly inside Breezy TV.'
+                    : 'Select a quick voice search below or press Back to type.'}
           </p>
         </div>
 

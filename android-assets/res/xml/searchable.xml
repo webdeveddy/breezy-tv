@@ -5,4 +5,4 @@
     android:voiceSearchMode="showVoiceSearchButton|launchRecognizer"
     android:voiceLanguageModel="free_form"
     android:voicePromptText="Speak to search Breezy TV"
-    android:includeInGlobalSearch="true" />
+    android:includeInGlobalSearch="false" />

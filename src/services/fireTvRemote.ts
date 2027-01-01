@@ -22,11 +22,13 @@ export type FireRemoteAction =
 
 export interface NativeFireRemoteBridge {
   startVoiceSearch: () => void;
+  stopVoiceSearch?: () => void;
   isFireTv?: () => boolean;
   exitApp?: () => void;
   getNativeCacheBytes?: () => number;
   clearNativeCache?: () => void;
   enforceNativeCacheCap?: () => void;
+  consumePendingVoiceQuery?: () => string;
 }
 
 declare global {
@@ -177,7 +179,7 @@ export function mapKeyboardEventToFireAction(
 }
 
 export type ParsedVoiceIntent =
-  | { type: 'navigate'; route: Exclude<NavRoute, 'detail'>; settingsTab?: 'general' | 'sources' | 'updates' }
+  | { type: 'navigate'; route: Exclude<NavRoute, 'detail'>; settingsTab?: 'general' | 'sources' | 'updates' | 'about' }
   | { type: 'player_control'; command: 'play' | 'pause' | 'rewind' | 'fast_forward' | 'mute' | 'unmute' | 'captions_on' | 'captions_off' | 'close' }
   | { type: 'sleep_timer'; minutes: SleepTimerMinutes }
   | { type: 'play_query'; query: string }
@@ -250,6 +252,9 @@ export function parseVoiceCommand(rawTranscript: string): ParsedVoiceIntent {
   if (/^(check for updates|update app|system updates|github updates|open updates)$/.test(lower)) {
     return { type: 'navigate', route: 'settings', settingsTab: 'updates' };
   }
+  if (/^(open |go to |show )?about(\s+breezy(\s+tv)?)?$/.test(lower)) {
+    return { type: 'navigate', route: 'settings', settingsTab: 'about' };
+  }
   if (/^(open |go to |show )?(sources|playlists|epg|channels settings)$/.test(lower)) {
     return { type: 'navigate', route: 'settings', settingsTab: 'sources' };
   }
@@ -314,6 +319,20 @@ export function triggerNativeFireVoiceSearch(): boolean {
   return false;
 }
 
+/**
+ * Immediately cancels and releases the native in-app SpeechRecognizer microphone
+ * so Firestick's system Alexa remains completely unobstructed when closing search or exiting.
+ */
+export function stopNativeFireVoiceSearch(): void {
+  if (typeof window !== 'undefined' && window.BreezyFireRemote?.stopVoiceSearch) {
+    try {
+      window.BreezyFireRemote.stopVoiceSearch();
+    } catch {
+      // Ignore cleanup errors
+    }
+  }
+}
+
 export const FIRE_REMOTE_SHORTCUTS: { button: string; action: string }[] = [
   { button: 'D-Pad & Select (OK)', action: 'Move smoothly across rows, menus, and confirm highlighted items' },
   { button: 'Back (↩)', action: 'Close TV Guide, player drawer, or stream; jump to nav rail; press twice on Home to exit' },
@@ -322,5 +341,5 @@ export const FIRE_REMOTE_SHORTCUTS: { button: string; action: string }[] = [
   { button: 'Play / Pause (⏯)', action: 'Play/Pause video, or immediately watch the highlighted channel or movie' },
   { button: 'Rewind / Fast Forward (⏪ ⏩)', action: 'Switch Live TV channels, seek ±10s in VOD, or page quickly through lists' },
   { button: 'CH+ / CH-', action: 'Flip directly to the next or previous Live TV channel' },
-  { button: 'Alexa / Voice Button (🎙️)', action: 'Launch Alexa & Voice Search from any screen' },
+  { button: 'Alexa / Voice Button (🎙️)', action: 'Search inside Breezy TV only (Firestick Alexa works normally after you exit)' },
 ];
