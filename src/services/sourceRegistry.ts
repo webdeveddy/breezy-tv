@@ -153,6 +153,26 @@ export function createCustomSource(input: {
   };
 }
 
+export function updateCustomSource(
+  existing: CustomPlaylistSource,
+  input: {
+    name: string;
+    kind: PlaylistSourceKind;
+    url?: string;
+    xtreamServer?: string;
+    xtreamUsername?: string;
+    xtreamPassword?: string;
+  }
+): CustomPlaylistSource {
+  const rebuilt = createCustomSource(input);
+  return {
+    ...rebuilt,
+    id: existing.id,
+    enabled: existing.enabled,
+    addedAt: existing.addedAt,
+  };
+}
+
 // Lightweight IndexedDB helper for Firestick local-first offline cache
 function openCacheDb(): Promise<IDBDatabase | null> {
   if (typeof indexedDB === 'undefined') return Promise.resolve(null);
@@ -249,17 +269,36 @@ async function fetchPlaylistText(
     return directRes.text();
   }
 
-  const res = await fetch('/api/sources/fetch-m3u', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(params),
-  });
-
-  const data = (await res.json()) as { content?: string; error?: string };
-  if (!res.ok || !data.content) {
-    throw new Error(data.error || `Failed to load playlist (HTTP ${res.status}).`);
+  // Try Express server proxy first (web / dev server)
+  try {
+    const res = await fetch('/api/sources/fetch-m3u', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(params),
+    });
+    const ct = res.headers.get('content-type') ?? '';
+    if (res.ok && ct.includes('application/json')) {
+      const data = (await res.json()) as { content?: string; error?: string };
+      if (data.content) return data.content;
+    }
+  } catch {
+    // Fall through to direct fetch on standalone Firestick Capacitor APK
   }
-  return data.content;
+
+  // Direct CORS fallback for standalone Fire TV Stick APK (GitHub raw, iptv-org, m3u.codes)
+  const fallbackUrl =
+    params.url ||
+    DEFAULT_SOURCES_REGISTRY.find((s) => s.id === params.sourceId)?.url;
+
+  if (!fallbackUrl || !isSafeHttpUrl(fallbackUrl)) {
+    throw new Error('Unable to resolve verified playlist URL.');
+  }
+
+  const direct = await fetch(fallbackUrl, { cache: params.bypassCache ? 'no-store' : 'default' });
+  if (!direct.ok) {
+    throw new Error(`Playlist host returned HTTP ${direct.status}.`);
+  }
+  return direct.text();
 }
 
 /**
@@ -361,6 +400,50 @@ export async function syncAllActivePlaylists(
   return { entries: allEntries, statuses };
 }
 
+async function syncXmltvEpgInWorker(
+  channelIds: string[],
+  enabledFeedIds: string[]
+): Promise<{ map: Record<string, EpgProgrammeItem[]>; feedResults: EpgFeedStatus[] }> {
+  const feeds = DEFAULT_EPG_FEEDS.filter((f) => enabledFeedIds.includes(f.id)).map((f) => ({
+    id: f.id,
+    url: f.url,
+    backupUrl: f.backupUrl,
+  }));
+  if (feeds.length === 0 || typeof Worker === 'undefined') {
+    return { map: {}, feedResults: [] };
+  }
+
+  return new Promise((resolve) => {
+    try {
+      const worker = new Worker(
+        new URL('../workers/epgDecompressWorker.ts', import.meta.url),
+        { type: 'module' }
+      );
+      const timer = window.setTimeout(() => {
+        worker.terminate();
+        resolve({ map: {}, feedResults: [] });
+      }, 25_000);
+
+      worker.onmessage = (e: MessageEvent<{ programmes?: Record<string, EpgProgrammeItem[]>; feedResults?: EpgFeedStatus[] }>) => {
+        window.clearTimeout(timer);
+        worker.terminate();
+        resolve({
+          map: e.data?.programmes ?? {},
+          feedResults: e.data?.feedResults ?? [],
+        });
+      };
+      worker.onerror = () => {
+        window.clearTimeout(timer);
+        worker.terminate();
+        resolve({ map: {}, feedResults: [] });
+      };
+      worker.postMessage({ feeds, channelIds, nowMs: Date.now() });
+    } catch {
+      resolve({ map: {}, feedResults: [] });
+    }
+  });
+}
+
 /**
  * Fetches compressed XMLTV EPG programmes off the main thread strictly for active playlist tvg-ids.
  */
@@ -380,23 +463,31 @@ export async function syncXmltvEpgForChannels(
     return { map: {}, feedResults: [] };
   }
 
-  const res = await fetch('/api/epg/fetch', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ feedIds: enabledFeedIds, channelIds }),
-  });
-
-  if (!res.ok) {
-    throw new Error(`EPG sync failed (HTTP ${res.status}).`);
+  try {
+    const res = await fetch('/api/epg/fetch', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ feedIds: enabledFeedIds, channelIds }),
+    });
+    const ct = res.headers.get('content-type') ?? '';
+    if (res.ok && ct.includes('application/json')) {
+      const data = (await res.json()) as {
+        programmes?: Record<string, EpgProgrammeItem[]>;
+        feedResults?: EpgFeedStatus[];
+      };
+      const map = data.programmes ?? {};
+      await saveCachedEpgMap(map);
+      return { map, feedResults: data.feedResults ?? [] };
+    }
+  } catch {
+    // Standalone Firestick APK has no Express backend — run off-thread Web Worker gzip stream
   }
 
-  const data = (await res.json()) as {
-    programmes?: Record<string, EpgProgrammeItem[]>;
-    feedResults?: EpgFeedStatus[];
-  };
-  const map = data.programmes ?? {};
-  await saveCachedEpgMap(map);
-  return { map, feedResults: data.feedResults ?? [] };
+  const workerResult = await syncXmltvEpgInWorker(channelIds, enabledFeedIds);
+  if (Object.keys(workerResult.map).length > 0) {
+    await saveCachedEpgMap(workerResult.map);
+  }
+  return workerResult;
 }
 
 function formatClock(ms: number): string {

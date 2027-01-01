@@ -1,18 +1,24 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState, type TouchEvent } from 'react';
 import Hls from 'hls.js';
 import {
   ArrowLeft,
   Copy,
   ExternalLink,
   FastForward,
+  Lock,
   Maximize2,
+  Minimize2,
   Pause,
+  PictureInPicture2,
   Play,
   RefreshCw,
   Rewind,
+  RotateCw,
   Settings2,
   SkipForward,
   Subtitles,
+  Sun,
+  Unlock,
   Volume2,
   VolumeX,
 } from 'lucide-react';
@@ -33,11 +39,17 @@ import {
   type DeviceDisplayProfile,
   type NetworkSpeedProfile,
 } from '../services/adaptiveDisplayEngine';
-import type { SettingsState, StreamSource } from '../data/catalog';
+import type { LiveChannel, SettingsState, StreamSource } from '../data/catalog';
 import {
   COMPLETION_THRESHOLD_PERCENT,
   formatTimecode,
 } from '../services/playbackStore';
+import {
+  mapKeyboardEventToFireAction,
+  type FireRemoteAction,
+} from '../services/fireTvRemote';
+import type { AdaptiveLayoutState } from '../services/windowClassEngine';
+import { BreezyBrandMark } from './BreezyBrandLogo';
 
 export interface NextEpisodeTarget {
   mediaId: string;
@@ -65,8 +77,11 @@ export interface PlayerSession {
 }
 
 interface PlayerOverlayProps {
+  layout: AdaptiveLayoutState;
   session: PlayerSession;
   settings: SettingsState;
+  liveChannels?: LiveChannel[];
+  onSelectChannel?: (channel: LiveChannel) => void;
   onSaveProgress: (
     mediaId: string,
     positionSec: number,
@@ -75,6 +90,8 @@ interface PlayerOverlayProps {
   ) => void;
   onPlayNextEpisode?: (next: NextEpisodeTarget) => void;
   onStreamDead?: (url: string, title: string) => void;
+  onChannelStep?: (delta: 1 | -1) => void;
+  onActivateVoiceSearch?: () => void;
   onClose: () => void;
 }
 
@@ -91,15 +108,22 @@ interface AudioOption {
   label: string;
 }
 
+interface NativePlayerBridge {
+  enterPiP?: () => boolean;
+  setPlaybackActive?: (active: boolean) => void;
+  setOrientation?: (mode: 'landscape' | 'portrait' | 'sensor') => void;
+}
+
 const ASPECT_LABELS: Record<AspectMode, string> = {
   auto: 'Auto',
   fit: 'Fit',
   fill: 'Fill',
+  zoom: 'Zoom',
   '16:9': '16:9',
   stretch: 'Stretch',
 };
 
-const ASPECT_ORDER: AspectMode[] = ['auto', 'fit', 'fill', '16:9', 'stretch'];
+const ASPECT_ORDER: AspectMode[] = ['auto', 'fit', 'fill', 'zoom', '16:9', 'stretch'];
 
 const SAMPLE_CAPTIONS: Record<Exclude<SubtitleMode, 'off'>, string[]> = {
   en: [
@@ -114,12 +138,22 @@ const SAMPLE_CAPTIONS: Record<Exclude<SubtitleMode, 'off'>, string[]> = {
   ],
 };
 
+function getNativeBridge(): NativePlayerBridge | undefined {
+  if (typeof window === 'undefined') return undefined;
+  return window.BreezyFireRemote as (typeof window.BreezyFireRemote & NativePlayerBridge) | undefined;
+}
+
 export function PlayerOverlay({
+  layout,
   session,
   settings,
+  liveChannels = [],
+  onSelectChannel,
   onSaveProgress,
   onPlayNextEpisode,
   onStreamDead,
+  onChannelStep,
+  onActivateVoiceSearch,
   onClose,
 }: PlayerOverlayProps) {
   const videoRef = useRef<HTMLVideoElement | null>(null);
@@ -127,10 +161,33 @@ export function PlayerOverlay({
   const osdTimerRef = useRef<number | null>(null);
   const retryTimerRef = useRef<number | null>(null);
   const seekBadgeTimerRef = useRef<number | null>(null);
+  const unlockHintTimerRef = useRef<number | null>(null);
+  const doubleTapTimerRef = useRef<number | null>(null);
+  const rippleTimerRef = useRef<number | null>(null);
   const retryAttemptRef = useRef<number>(0);
+  const mediaRecoveryCountRef = useRef<number>(0);
   const playBtnRef = useRef<HTMLButtonElement | null>(null);
   const retryBtnRef = useRef<HTMLButtonElement | null>(null);
   const lastSavedSecRef = useRef<number>(0);
+  const lastTapRef = useRef<{ time: number; side: 'left' | 'right' | 'center' }>({
+    time: 0,
+    side: 'center',
+  });
+  const gestureRef = useRef<{
+    mode: 'none' | 'brightness' | 'volume' | 'pinch';
+    startY: number;
+    startValue: number;
+    startPinchDist: number;
+    startZoom: number;
+    moved: boolean;
+  }>({
+    mode: 'none',
+    startY: 0,
+    startValue: 1,
+    startPinchDist: 0,
+    startZoom: 1,
+    moved: false,
+  });
 
   const [sourceIndex, setSourceIndex] = useState(0);
   const [reloadNonce, setReloadNonce] = useState(0);
@@ -143,10 +200,21 @@ export function PlayerOverlay({
   const [duration, setDuration] = useState(session.fallbackDurationSec ?? 600);
   const [bufferedPercent, setBufferedPercent] = useState(0);
   const [muted, setMuted] = useState(false);
+  const [volume, setVolume] = useState(1);
+  const [brightness, setBrightness] = useState(1);
 
   const [osdVisible, setOsdVisible] = useState(true);
   const [activeDrawer, setActiveDrawer] = useState<ActiveDrawer>(null);
   const [seekBadge, setSeekBadge] = useState<string | null>(null);
+  const [gestureHud, setGestureHud] = useState<{ kind: 'brightness' | 'volume'; percent: number } | null>(null);
+  const [seekRipple, setSeekRipple] = useState<{ side: 'left' | 'right'; label: string } | null>(null);
+
+  // Mobile player features: Screen Lock, Pinch Zoom, Fullscreen / Rotation
+  const [screenLocked, setScreenLocked] = useState(false);
+  const [showUnlockHint, setShowUnlockHint] = useState(false);
+  const [pinchZoomScale, setPinchZoomScale] = useState(1);
+  const [isFullscreen, setIsFullscreen] = useState(false);
+  const [forcedLandscape, setForcedLandscape] = useState(false);
 
   const [qualityOptions, setQualityOptions] = useState<QualityOption[]>([
     { levelIndex: -1, label: 'Auto' },
@@ -191,12 +259,51 @@ export function PlayerOverlay({
     autoResolution: settings.autoResolution,
     autoStreamSpeed: settings.autoStreamSpeed,
     hdrStreaming: settings.hdrStreaming,
+    cellularQualityCap: settings.cellularQualityCap,
   });
 
   const [upNextCountdown, setUpNextCountdown] = useState<number | null>(null);
   const [upNextDismissed, setUpNextDismissed] = useState(false);
 
   const currentSource = session.sources[sourceIndex] ?? session.sources[0];
+  const isTabletop = !layout.isTvMode && layout.posture === 'tabletop';
+  const hingeTopPx = isTabletop
+    ? Math.max(180, Math.min(layout.height - 200, layout.hingeTopPx ?? Math.round(layout.height * 0.48)))
+    : null;
+  const hingeBottomPx = isTabletop
+    ? Math.max(hingeTopPx ?? 180, layout.hingeBottomPx ?? hingeTopPx ?? Math.round(layout.height * 0.5))
+    : null;
+
+  const canEnterPiP =
+    !layout.isTvMode &&
+    (Boolean(getNativeBridge()?.enterPiP) ||
+      (typeof document !== 'undefined' && 'pictureInPictureEnabled' in document && document.pictureInPictureEnabled));
+
+  // Notify native Android activity whether playback is active (enables seamless auto-PiP on Home press)
+  useEffect(() => {
+    const bridge = getNativeBridge();
+    bridge?.setPlaybackActive?.(isPlaying && !streamError);
+    return () => {
+      bridge?.setPlaybackActive?.(false);
+    };
+  }, [isPlaying, streamError]);
+
+  // Restore orientation sensor lock when leaving player
+  useEffect(() => {
+    return () => {
+      getNativeBridge()?.setOrientation?.('sensor');
+      if (document.fullscreenElement) {
+        document.exitFullscreen().catch(() => {});
+      }
+    };
+  }, []);
+
+  // Track fullscreen state
+  useEffect(() => {
+    const onFsChange = () => setIsFullscreen(Boolean(document.fullscreenElement));
+    document.addEventListener('fullscreenchange', onFsChange);
+    return () => document.removeEventListener('fullscreenchange', onFsChange);
+  }, []);
 
   // Subscribe to device viewport/orientation & network changes + initial speed probe
   useEffect(() => {
@@ -216,7 +323,7 @@ export function PlayerOverlay({
     };
   }, []);
 
-  // Dynamically apply resolution cap & adaptive buffer ceiling to live hls.js engine whenever speed/screen changes
+  // Dynamically apply resolution cap & adaptive buffer ceiling to live hls.js engine whenever speed/screen/cellular cap changes
   useEffect(() => {
     const hls = hlsRef.current;
     if (!hls) return;
@@ -224,7 +331,13 @@ export function PlayerOverlay({
     hls.config.maxBufferLength = adaptiveDecision.recommendedBufferSec;
     hls.config.abrBandWidthFactor = adaptiveDecision.abrBandwidthFactor;
 
-    if (selectedQuality === -1 && (settings.autoResolution || settings.autoStreamSpeed || !settings.hdrStreaming)) {
+    if (
+      selectedQuality === -1 &&
+      (settings.autoResolution ||
+        settings.autoStreamSpeed ||
+        !settings.hdrStreaming ||
+        (networkProfile.isMetered && settings.cellularQualityCap !== 'unlimited'))
+    ) {
       hls.autoLevelCapping = findHlsAutoLevelCap(hls.levels, adaptiveDecision.targetMaxHeight);
     } else if (selectedQuality === -1) {
       hls.autoLevelCapping = -1;
@@ -233,13 +346,21 @@ export function PlayerOverlay({
     adaptiveDecision.abrBandwidthFactor,
     adaptiveDecision.recommendedBufferSec,
     adaptiveDecision.targetMaxHeight,
+    networkProfile.isMetered,
     selectedQuality,
     settings.autoResolution,
     settings.autoStreamSpeed,
+    settings.cellularQualityCap,
     settings.hdrStreaming,
   ]);
 
   const wakeOsd = useCallback(() => {
+    if (screenLocked) {
+      setShowUnlockHint(true);
+      if (unlockHintTimerRef.current) window.clearTimeout(unlockHintTimerRef.current);
+      unlockHintTimerRef.current = window.setTimeout(() => setShowUnlockHint(false), 3000);
+      return;
+    }
     setOsdVisible(true);
     if (osdTimerRef.current) window.clearTimeout(osdTimerRef.current);
     osdTimerRef.current = window.setTimeout(() => {
@@ -249,12 +370,18 @@ export function PlayerOverlay({
         return null;
       });
     }, 4000);
-  }, []);
+  }, [screenLocked]);
 
   const flashSeekBadge = useCallback((label: string) => {
     setSeekBadge(label);
     if (seekBadgeTimerRef.current) window.clearTimeout(seekBadgeTimerRef.current);
     seekBadgeTimerRef.current = window.setTimeout(() => setSeekBadge(null), 950);
+  }, []);
+
+  const flashSeekRipple = useCallback((side: 'left' | 'right', label: string) => {
+    setSeekRipple({ side, label });
+    if (rippleTimerRef.current) window.clearTimeout(rippleTimerRef.current);
+    rippleTimerRef.current = window.setTimeout(() => setSeekRipple(null), 650);
   }, []);
 
   const persistProgressNow = useCallback(() => {
@@ -312,11 +439,13 @@ export function PlayerOverlay({
   const handleSwitchSource = useCallback(() => {
     if (session.sources.length <= 1) {
       retryAttemptRef.current = 0;
+      mediaRecoveryCountRef.current = 0;
       setStreamError(null);
       setReloadNonce((n) => n + 1);
       return;
     }
     retryAttemptRef.current = 0;
+    mediaRecoveryCountRef.current = 0;
     setStreamError(null);
     setStatusNote('Switching to backup stream source...');
     setSourceIndex((prev) => (prev + 1) % session.sources.length);
@@ -324,12 +453,13 @@ export function PlayerOverlay({
 
   const handleRetry = useCallback(() => {
     retryAttemptRef.current = 0;
+    mediaRecoveryCountRef.current = 0;
     setStreamError(null);
     setStatusNote('Reconnecting to stream...');
     setReloadNonce((n) => n + 1);
   }, []);
 
-  // Reset state when switching session (e.g. Next Episode)
+  // Reset state when switching session (e.g. Next Episode or Live Channel Switch)
   useEffect(() => {
     setSourceIndex(0);
     setReloadNonce(0);
@@ -340,9 +470,10 @@ export function PlayerOverlay({
     setCurrentTime(session.resumeTimeSec ?? 0);
     setDuration(session.fallbackDurationSec ?? 600);
     retryAttemptRef.current = 0;
+    mediaRecoveryCountRef.current = 0;
   }, [session.mediaId, session.episodeId, session.resumeTimeSec, session.fallbackDurationSec]);
 
-  // Attach HLS.js / Native HLS streaming engine with automatic backoff & failover
+  // Attach HLS.js / Native HLS streaming engine with automatic backoff, software codec fallback & failover
   useEffect(() => {
     const video = videoRef.current;
     if (!video || !currentSource) return;
@@ -375,7 +506,6 @@ export function PlayerOverlay({
           }
         })
         .catch(() => {
-          // Autoplay policy fallback: try muted start so stream still boots cleanly
           video.muted = true;
           setMuted(true);
           video.play().catch(() => {
@@ -391,6 +521,7 @@ export function PlayerOverlay({
       }
       if (sourceIndex + 1 < session.sources.length) {
         retryAttemptRef.current = 0;
+        mediaRecoveryCountRef.current = 0;
         setStatusNote(`Primary stream interrupted. Switching to ${session.sources[sourceIndex + 1].label}...`);
         setSourceIndex((idx) => idx + 1);
       } else {
@@ -420,9 +551,11 @@ export function PlayerOverlay({
         lowLatencyMode: Boolean(session.isLive),
         startLevel: -1,
         capLevelToPlayerSize: settings.autoResolution,
-        maxBufferLength: adaptiveDecision.recommendedBufferSec,
-        maxMaxBufferLength: 45,
-        backBufferLength: 15,
+        maxBufferLength: layout.isLowRam
+          ? Math.min(adaptiveDecision.recommendedBufferSec, 15)
+          : adaptiveDecision.recommendedBufferSec,
+        maxMaxBufferLength: layout.isLowRam ? 24 : 45,
+        backBufferLength: layout.isLowRam ? 8 : 15,
         maxBufferHole: 0.5,
         manifestLoadingTimeOut: 8000,
         manifestLoadingMaxRetry: 2,
@@ -440,6 +573,7 @@ export function PlayerOverlay({
       hls.on(Hls.Events.MANIFEST_PARSED, (_event, data) => {
         if (cancelled) return;
         retryAttemptRef.current = 0;
+        mediaRecoveryCountRef.current = 0;
         setStatusNote(null);
 
         if (data.levels && data.levels.length > 0) {
@@ -519,8 +653,21 @@ export function PlayerOverlay({
             'We could not reach this video stream. Check your connection or switch to another source.'
           );
         } else if (data.type === Hls.ErrorTypes.MEDIA_ERROR) {
-          setStatusNote('Recovering video decoder...');
-          hls.recoverMediaError();
+          // Hardware decoder recovery -> software audio/codec fallback -> mirror failover
+          const attempt = mediaRecoveryCountRef.current;
+          mediaRecoveryCountRef.current = attempt + 1;
+          if (attempt === 0) {
+            setStatusNote('Recovering hardware video decoder...');
+            hls.recoverMediaError();
+          } else if (attempt === 1) {
+            setStatusNote('Switching to software codec fallback...');
+            hls.swapAudioCodec();
+            hls.recoverMediaError();
+          } else {
+            triggerFailoverOrError(
+              'Hardware and software decoders could not decode this stream. Try another source or VLC.'
+            );
+          }
         } else {
           triggerFailoverOrError(
             'Playback stopped unexpectedly. Try reconnecting or switching the stream source.'
@@ -554,6 +701,7 @@ export function PlayerOverlay({
   }, [
     cleanupMediaEngine,
     currentSource,
+    layout.isLowRam,
     onStreamDead,
     reloadNonce,
     session.isLive,
@@ -674,11 +822,53 @@ export function PlayerOverlay({
     upNextDismissed,
   ]);
 
-  // Strict Firestick RAM cleanup when tab/app goes to background
+  // Listen for native Android Audio Focus loss, Headphone/Bluetooth disconnect, and PiP RemoteActions
+  useEffect(() => {
+    const onAudioInterrupt = (evt: Event) => {
+      const reason = (evt as CustomEvent<{ reason?: string }>).detail?.reason;
+      const video = videoRef.current;
+      if (video && !video.paused) {
+        video.pause();
+      }
+      persistProgressNow();
+      if (reason === 'becoming_noisy') {
+        flashSeekBadge('Paused · Audio disconnected');
+      } else if (reason === 'focus_loss') {
+        flashSeekBadge('Paused · Audio focus lost');
+      }
+    };
+
+    const onPipAction = (evt: Event) => {
+      const action = (evt as CustomEvent<{ action?: string }>).detail?.action;
+      const video = videoRef.current;
+      if (action === 'toggle' && video) {
+        if (video.paused) {
+          video.play().catch(() => {});
+        } else {
+          video.pause();
+        }
+      } else if (action === 'close') {
+        handleExit();
+      }
+    };
+
+    window.addEventListener('breezy-audio-interrupt', onAudioInterrupt);
+    window.addEventListener('breezy-pip-action', onPipAction);
+    return () => {
+      window.removeEventListener('breezy-audio-interrupt', onAudioInterrupt);
+      window.removeEventListener('breezy-pip-action', onPipAction);
+    };
+  }, [flashSeekBadge, handleExit, persistProgressNow]);
+
+  // Background pause (respects active Web/Native PiP so PiP keeps playing)
   useEffect(() => {
     const onVisibility = () => {
-      if (document.hidden && videoRef.current) {
+      const inWebPiP = Boolean(document.pictureInPictureElement);
+      const inNativeAndroid = Boolean(getNativeBridge()?.enterPiP);
+      if (document.hidden && videoRef.current && !inWebPiP && !inNativeAndroid) {
         videoRef.current.pause();
+        persistProgressNow();
+      } else if (document.hidden) {
         persistProgressNow();
       }
     };
@@ -699,13 +889,16 @@ export function PlayerOverlay({
     return () => window.clearTimeout(timer);
   }, [onPlayNextEpisode, session.nextEpisode, upNextCountdown]);
 
-  // Initial focus + OSD timer
+  // Initial focus + OSD timer cleanup
   useEffect(() => {
     playBtnRef.current?.focus();
     wakeOsd();
     return () => {
       if (osdTimerRef.current) window.clearTimeout(osdTimerRef.current);
       if (seekBadgeTimerRef.current) window.clearTimeout(seekBadgeTimerRef.current);
+      if (unlockHintTimerRef.current) window.clearTimeout(unlockHintTimerRef.current);
+      if (doubleTapTimerRef.current) window.clearTimeout(doubleTapTimerRef.current);
+      if (rippleTimerRef.current) window.clearTimeout(rippleTimerRef.current);
     };
   }, [wakeOsd]);
 
@@ -780,12 +973,63 @@ export function PlayerOverlay({
     const idx = ASPECT_ORDER.indexOf(aspectMode);
     const next = ASPECT_ORDER[(idx + 1) % ASPECT_ORDER.length];
     setAspectMode(next);
+    setPinchZoomScale(next === 'zoom' ? 1.18 : 1);
     flashSeekBadge(
       next === 'auto'
         ? `Aspect Ratio · Auto (${adaptiveDecision.aspectReason})`
         : `Aspect Ratio · ${ASPECT_LABELS[next]}`
     );
     wakeOsd();
+  };
+
+  const handleToggleFullscreenRotate = async () => {
+    const bridge = getNativeBridge();
+    const nextLandscape = !forcedLandscape;
+    setForcedLandscape(nextLandscape);
+
+    if (bridge?.setOrientation) {
+      bridge.setOrientation(nextLandscape ? 'landscape' : 'sensor');
+      flashSeekBadge(nextLandscape ? 'Landscape Fullscreen' : 'Auto-Rotate');
+      wakeOsd();
+      return;
+    }
+
+    try {
+      if (!document.fullscreenElement) {
+        await document.documentElement.requestFullscreen();
+        const orient = screen.orientation as ScreenOrientation & {
+          lock?: (orientation: string) => Promise<void>;
+        };
+        await orient.lock?.('landscape').catch(() => {});
+      } else {
+        await document.exitFullscreen();
+      }
+    } catch {
+      flashSeekBadge(nextLandscape ? 'Rotate device for widescreen' : 'Standard View');
+    }
+    wakeOsd();
+  };
+
+  const handleEnterPiP = async () => {
+    const bridge = getNativeBridge();
+    if (bridge?.enterPiP) {
+      const ok = bridge.enterPiP();
+      if (!ok) {
+        flashSeekBadge('PiP requires Android 8.0+');
+      }
+      return;
+    }
+    const video = videoRef.current;
+    if (!video) return;
+    try {
+      if (document.pictureInPictureElement) {
+        await document.exitPictureInPicture();
+      } else if ('requestPictureInPicture' in video) {
+        await video.requestPictureInPicture();
+      }
+    } catch {
+      flashSeekBadge('Picture-in-Picture unavailable');
+    }
   };
 
   const handleLaunchExternalPlayer = (target: ExternalPlayerTarget) => {
@@ -813,13 +1057,155 @@ export function PlayerOverlay({
     setActiveDrawer(null);
   };
 
-  // Full Fire TV Remote & Keyboard Controls
+  // Touch Gesture Handlers (single tap OSD toggle, double-tap ±10s seek, vertical swipe brightness/volume, 2-finger pinch zoom)
+  const handleSurfaceTouchStart = (e: TouchEvent<HTMLDivElement>) => {
+    if (screenLocked) {
+      setShowUnlockHint(true);
+      if (unlockHintTimerRef.current) window.clearTimeout(unlockHintTimerRef.current);
+      unlockHintTimerRef.current = window.setTimeout(() => setShowUnlockHint(false), 3000);
+      return;
+    }
+
+    if (e.touches.length === 2) {
+      const dx = e.touches[0].clientX - e.touches[1].clientX;
+      const dy = e.touches[0].clientY - e.touches[1].clientY;
+      gestureRef.current = {
+        mode: 'pinch',
+        startY: 0,
+        startValue: 1,
+        startPinchDist: Math.hypot(dx, dy) || 1,
+        startZoom: pinchZoomScale,
+        moved: true,
+      };
+      return;
+    }
+
+    if (e.touches.length === 1) {
+      const touch = e.touches[0];
+      const rect = e.currentTarget.getBoundingClientRect();
+      const isLeftHalf = touch.clientX - rect.left < rect.width / 2;
+      gestureRef.current = {
+        mode: isLeftHalf ? 'brightness' : 'volume',
+        startY: touch.clientY,
+        startValue: isLeftHalf ? brightness : muted ? 0 : volume,
+        startPinchDist: 0,
+        startZoom: pinchZoomScale,
+        moved: false,
+      };
+    }
+  };
+
+  const handleSurfaceTouchMove = (e: TouchEvent<HTMLDivElement>) => {
+    if (screenLocked) return;
+    const g = gestureRef.current;
+
+    if (g.mode === 'pinch' && e.touches.length === 2) {
+      const dx = e.touches[0].clientX - e.touches[1].clientX;
+      const dy = e.touches[0].clientY - e.touches[1].clientY;
+      const dist = Math.hypot(dx, dy);
+      const ratio = dist / g.startPinchDist;
+      const nextZoom = Math.max(1, Math.min(1.4, g.startZoom * ratio));
+      setPinchZoomScale(nextZoom);
+      if (nextZoom > 1.12) {
+        setAspectMode('zoom');
+      } else if (nextZoom > 1.03) {
+        setAspectMode('fill');
+      } else {
+        setAspectMode('fit');
+      }
+      flashSeekBadge(`Zoom ${Math.round(nextZoom * 100)}%`);
+      return;
+    }
+
+    if ((g.mode === 'brightness' || g.mode === 'volume') && e.touches.length === 1) {
+      const dy = g.startY - e.touches[0].clientY;
+      if (!g.moved && Math.abs(dy) < 16) return;
+      g.moved = true;
+      const delta = dy / 220;
+
+      if (g.mode === 'brightness') {
+        const nextB = Math.max(0.25, Math.min(1, g.startValue + delta));
+        setBrightness(nextB);
+        setGestureHud({ kind: 'brightness', percent: Math.round(nextB * 100) });
+      } else {
+        const nextV = Math.max(0, Math.min(1, g.startValue + delta));
+        setVolume(nextV);
+        if (videoRef.current) {
+          videoRef.current.volume = nextV;
+          videoRef.current.muted = nextV === 0;
+        }
+        setMuted(nextV === 0);
+        setGestureHud({ kind: 'volume', percent: Math.round(nextV * 100) });
+      }
+    }
+  };
+
+  const handleSurfaceTouchEnd = (e: TouchEvent<HTMLDivElement>) => {
+    if (screenLocked) return;
+    const g = gestureRef.current;
+    if (g.moved) {
+      setGestureHud(null);
+      g.mode = 'none';
+      g.moved = false;
+      return;
+    }
+    g.mode = 'none';
+
+    const changed = e.changedTouches[0];
+    if (!changed) return;
+    const rect = e.currentTarget.getBoundingClientRect();
+    const relX = (changed.clientX - rect.left) / Math.max(1, rect.width);
+    const side: 'left' | 'right' | 'center' = relX < 0.35 ? 'left' : relX > 0.65 ? 'right' : 'center';
+    const now = Date.now();
+
+    if (
+      !session.isLive &&
+      side !== 'center' &&
+      lastTapRef.current.side === side &&
+      now - lastTapRef.current.time < 280
+    ) {
+      if (doubleTapTimerRef.current) window.clearTimeout(doubleTapTimerRef.current);
+      lastTapRef.current = { time: 0, side: 'center' };
+      const delta = side === 'left' ? -10 : 10;
+      seekBy(delta);
+      flashSeekRipple(side, delta < 0 ? '-10s' : '+10s');
+      return;
+    }
+
+    lastTapRef.current = { time: now, side };
+    if (doubleTapTimerRef.current) window.clearTimeout(doubleTapTimerRef.current);
+    doubleTapTimerRef.current = window.setTimeout(() => {
+      setOsdVisible((prev) => {
+        const next = !prev;
+        if (next) {
+          if (osdTimerRef.current) window.clearTimeout(osdTimerRef.current);
+          osdTimerRef.current = window.setTimeout(() => {
+            setActiveDrawer((drawer) => {
+              if (drawer !== null) return drawer;
+              setOsdVisible(false);
+              return null;
+            });
+          }, 4000);
+        } else {
+          setActiveDrawer(null);
+        }
+        return next;
+      });
+    }, 240);
+  };
+
+  // Full Fire TV Remote (Hardware + Native Bridge), Keyboard, Mouse & Voice Playback Controls
   useEffect(() => {
-    const onKeyDown = (e: KeyboardEvent) => {
+    const handleRemoteAction = (action: FireRemoteAction) => {
+      if (screenLocked && action !== 'BACK') return;
       wakeOsd();
 
-      if (e.key === 'Escape' || e.key === 'Backspace' || e.key === 'BrowserBack') {
-        e.preventDefault();
+      if (action === 'BACK') {
+        if (screenLocked) {
+          setScreenLocked(false);
+          flashSeekBadge('Screen Unlocked');
+          return;
+        }
         if (activeDrawer !== null) {
           setActiveDrawer(null);
         } else {
@@ -828,44 +1214,130 @@ export function PlayerOverlay({
         return;
       }
 
-      if (e.key === 'MediaPlayPause' || e.key === 'k' || (e.key === ' ' && activeDrawer === null)) {
-        const tag = (e.target as HTMLElement | null)?.tagName;
-        if (e.key === ' ' && tag === 'BUTTON') return;
-        e.preventDefault();
+      if (action === 'VOICE_SEARCH') {
+        onActivateVoiceSearch?.();
+        return;
+      }
+
+      if (action === 'MENU') {
+        setActiveDrawer((prev) => (prev === null ? 'quality' : null));
+        return;
+      }
+
+      if (action === 'CHANNEL_UP' && session.isLive && onChannelStep) {
+        onChannelStep(1);
+        return;
+      }
+
+      if (action === 'CHANNEL_DOWN' && session.isLive && onChannelStep) {
+        onChannelStep(-1);
+        return;
+      }
+
+      if (action === 'PLAY_PAUSE') {
         togglePlayPause();
-      } else if (e.key === 'MediaPlay') {
-        e.preventDefault();
+      } else if (action === 'PLAY') {
         videoRef.current?.play().catch(() => {});
-      } else if (e.key === 'MediaPause') {
-        e.preventDefault();
+      } else if (action === 'PAUSE') {
         videoRef.current?.pause();
-      } else if (e.key === 'MediaRewind' || e.key === 'j') {
-        e.preventDefault();
+      } else if (action === 'REWIND') {
         seekBy(-10);
-      } else if (e.key === 'MediaFastForward' || e.key === 'l') {
-        e.preventDefault();
+      } else if (action === 'FAST_FORWARD') {
         seekBy(10);
-      } else if (e.key === 'ArrowLeft' && activeDrawer === null) {
-        e.preventDefault();
+      } else if (action === 'LEFT' && activeDrawer === null) {
         seekBy(-10);
-      } else if (e.key === 'ArrowRight' && activeDrawer === null) {
-        e.preventDefault();
+      } else if (action === 'RIGHT' && activeDrawer === null) {
         seekBy(10);
-      } else if (e.key === 'm') {
-        e.preventDefault();
+      } else if (action === 'MUTE') {
         setMuted((m) => {
           if (videoRef.current) videoRef.current.muted = !m;
           return !m;
         });
+      }
+    };
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      wakeOsd();
+      const mapped = mapKeyboardEventToFireAction(e, false);
+      if (mapped && mapped !== 'UP' && mapped !== 'DOWN' && mapped !== 'SELECT') {
+        e.preventDefault();
+        handleRemoteAction(mapped);
+        return;
+      }
+
+      if (screenLocked) return;
+
+      if (e.key === 'k' || (e.key === ' ' && activeDrawer === null)) {
+        const tag = (e.target as HTMLElement | null)?.tagName;
+        if (e.key === ' ' && tag === 'BUTTON') return;
+        e.preventDefault();
+        togglePlayPause();
+      } else if (e.key === 'j') {
+        e.preventDefault();
+        seekBy(-10);
+      } else if (e.key === 'l') {
+        e.preventDefault();
+        seekBy(10);
+      } else if (e.key === 'm') {
+        e.preventDefault();
+        handleRemoteAction('MUTE');
       } else if (e.key === 'c') {
         e.preventDefault();
         setSubtitleMode((s) => (s === 'off' ? 'en' : 'off'));
+      } else if (e.key === 'f') {
+        e.preventDefault();
+        void handleToggleFullscreenRotate();
+      }
+    };
+
+    const onNativeRemoteKey = (evt: Event) => {
+      const action = (evt as CustomEvent<{ action?: FireRemoteAction }>).detail?.action;
+      if (action) handleRemoteAction(action);
+    };
+
+    const onVoicePlayerCommand = (evt: Event) => {
+      const cmd = (evt as CustomEvent<{ command?: string }>).detail?.command;
+      if (!cmd) return;
+      wakeOsd();
+      if (cmd === 'pause') videoRef.current?.pause();
+      else if (cmd === 'play') videoRef.current?.play().catch(() => {});
+      else if (cmd === 'rewind') seekBy(-15);
+      else if (cmd === 'fast_forward') seekBy(15);
+      else if (cmd === 'mute') {
+        setMuted(true);
+        if (videoRef.current) videoRef.current.muted = true;
+      } else if (cmd === 'unmute') {
+        setMuted(false);
+        if (videoRef.current) videoRef.current.muted = false;
+      } else if (cmd === 'captions_on') {
+        setSubtitleMode('en');
+      } else if (cmd === 'captions_off') {
+        setSubtitleMode('off');
+      } else if (cmd === 'close') {
+        handleExit();
       }
     };
 
     window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [activeDrawer, handleExit, seekBy, togglePlayPause, wakeOsd]);
+    window.addEventListener('breezy-remote-key', onNativeRemoteKey);
+    window.addEventListener('breezy-player-voice-command', onVoicePlayerCommand);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('breezy-remote-key', onNativeRemoteKey);
+      window.removeEventListener('breezy-player-voice-command', onVoicePlayerCommand);
+    };
+  }, [
+    activeDrawer,
+    flashSeekBadge,
+    handleExit,
+    onActivateVoiceSearch,
+    onChannelStep,
+    screenLocked,
+    seekBy,
+    session.isLive,
+    togglePlayPause,
+    wakeOsd,
+  ]);
 
   const progressPercent =
     session.isLive
@@ -877,7 +1349,7 @@ export function PlayerOverlay({
   const effectiveAspect = aspectMode === 'auto' ? adaptiveDecision.resolvedAspectMode : aspectMode;
 
   const videoAspectClass =
-    effectiveAspect === 'fill'
+    effectiveAspect === 'fill' || effectiveAspect === 'zoom'
       ? 'h-full w-full object-cover'
       : effectiveAspect === 'stretch'
         ? 'h-full w-full object-fill'
@@ -885,22 +1357,515 @@ export function PlayerOverlay({
           ? 'mx-auto my-auto aspect-video max-h-full w-full object-cover'
           : 'h-full w-full object-contain';
 
+  const effectiveZoom = effectiveAspect === 'zoom' ? Math.max(1.16, pinchZoomScale) : pinchZoomScale;
+
   const activeCaptionText =
     subtitleMode === 'off'
       ? null
       : SAMPLE_CAPTIONS[subtitleMode][Math.floor(currentTime / 6) % 3];
 
+  const controlsPanelContent = (
+    <>
+      {/* Contextual Track & External Player Drawer */}
+      {activeDrawer && !screenLocked && (
+        <div className="self-end rounded-2xl border border-outline bg-surface-container/95 p-4 shadow-2xl backdrop-blur-xl">
+          <div className="mb-3 font-label text-sm font-semibold text-on-surface-variant uppercase">
+            {activeDrawer === 'quality'
+              ? `Video Quality · ${displayProfile.deviceClass} (${displayProfile.resolutionLabel}) · ${networkProfile.mbps.toFixed(1)} Mbps`
+              : activeDrawer === 'audio'
+                ? 'Audio Track'
+                : activeDrawer === 'external'
+                  ? 'Open in External Player (Android ACTION_VIEW)'
+                  : 'Subtitles & Captions'}
+          </div>
+          {activeDrawer === 'quality' && (
+            <div className="mb-3 font-body text-xs text-primary">
+              Smart Auto cap: {adaptiveDecision.targetLabel} ({networkProfile.tierLabel}
+              {networkProfile.isMetered ? ' · Cellular' : ''}) · Buffer{' '}
+              {adaptiveDecision.recommendedBufferSec}s
+            </div>
+          )}
+          <div className="flex flex-wrap gap-2">
+            {activeDrawer === 'quality' &&
+              qualityOptions.map((opt) => (
+                <button
+                  key={opt.levelIndex}
+                  type="button"
+                  onClick={() => handleSelectQuality(opt.levelIndex)}
+                  className={`min-h-[44px] cursor-pointer rounded-full px-4 py-2 font-label text-sm font-semibold focus:outline-none focus-visible:ring-2 focus-visible:ring-primary ${
+                    selectedQuality === opt.levelIndex
+                      ? 'bg-primary text-on-primary'
+                      : 'border border-outline bg-surface-container-low text-on-surface hover:border-primary'
+                  }`}
+                >
+                  {opt.levelIndex === -1
+                    ? `Auto (${adaptiveDecision.targetLabel})`
+                    : opt.label}
+                </button>
+              ))}
+
+            {activeDrawer === 'audio' &&
+              audioOptions.map((opt) => (
+                <button
+                  key={opt.trackIndex}
+                  type="button"
+                  onClick={() => handleSelectAudio(opt.trackIndex)}
+                  className={`min-h-[44px] cursor-pointer rounded-full px-4 py-2 font-label text-sm font-semibold focus:outline-none focus-visible:ring-2 focus-visible:ring-primary ${
+                    selectedAudio === opt.trackIndex
+                      ? 'bg-primary text-on-primary'
+                      : 'border border-outline bg-surface-container-low text-on-surface hover:border-primary'
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              ))}
+
+            {activeDrawer === 'subtitles' &&
+              ([
+                { id: 'off', label: 'Off' },
+                { id: 'en', label: 'English CC' },
+                { id: 'es', label: 'Español' },
+              ] as const).map((opt) => (
+                <button
+                  key={opt.id}
+                  type="button"
+                  onClick={() => handleSelectSubtitle(opt.id)}
+                  className={`min-h-[44px] cursor-pointer rounded-full px-4 py-2 font-label text-sm font-semibold focus:outline-none focus-visible:ring-2 focus-visible:ring-primary ${
+                    subtitleMode === opt.id
+                      ? 'bg-primary text-on-primary'
+                      : 'border border-outline bg-surface-container-low text-on-surface hover:border-primary'
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              ))}
+
+            {activeDrawer === 'external' && (
+              <>
+                {EXTERNAL_PLAYERS.map((player) => (
+                  <button
+                    key={player.id}
+                    type="button"
+                    onClick={() => handleLaunchExternalPlayer(player.id)}
+                    className="inline-flex min-h-[44px] cursor-pointer items-center gap-2 rounded-full border border-outline bg-surface-container-low px-4 py-2 font-label text-sm font-semibold text-on-surface hover:border-primary hover:bg-primary hover:text-on-primary focus:outline-none focus-visible:ring-2 focus-visible:ring-primary"
+                  >
+                    <ExternalLink className="h-4 w-4" aria-hidden="true" />
+                    <span>{player.name}</span>
+                  </button>
+                ))}
+                <button
+                  type="button"
+                  onClick={handleCopyStreamUrl}
+                  className="inline-flex min-h-[44px] cursor-pointer items-center gap-2 rounded-full border border-outline bg-surface-container-high px-4 py-2 font-label text-sm font-semibold text-on-surface-variant hover:border-primary hover:text-on-surface focus:outline-none focus-visible:ring-2 focus-visible:ring-primary"
+                >
+                  <Copy className="h-4 w-4" aria-hidden="true" />
+                  <span>Copy Stream URL</span>
+                </button>
+              </>
+            )}
+          </div>
+        </div>
+      )}
+
+      <div className="flex flex-col gap-0.5">
+        <h2 className="truncate font-display text-xl font-bold text-on-surface sm:text-[28px] lg:text-[38px]">
+          {session.title}
+        </h2>
+        <p className="truncate font-body text-sm text-on-surface-variant sm:text-base lg:text-lg">
+          {session.subtitle}
+        </p>
+      </div>
+
+      {/* Interactive Scrubber with Buffered Range */}
+      <div className="flex items-center gap-3 sm:gap-4">
+        <span className="w-14 font-label text-xs font-semibold text-on-surface tabular-nums sm:w-16 sm:text-sm">
+          {session.isLive ? 'LIVE' : formatTimecode(currentTime)}
+        </span>
+        <div
+          role="slider"
+          tabIndex={session.isLive ? -1 : 0}
+          aria-label="Playback position"
+          aria-valuemin={0}
+          aria-valuemax={Math.round(duration)}
+          aria-valuenow={Math.round(currentTime)}
+          onClick={(e) => {
+            if (session.isLive || !videoRef.current || duration <= 0) return;
+            const rect = e.currentTarget.getBoundingClientRect();
+            const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+            const nextTime = ratio * duration;
+            videoRef.current.currentTime = nextTime;
+            setCurrentTime(nextTime);
+            flashSeekBadge(formatTimecode(nextTime));
+          }}
+          className="relative h-3 flex-1 cursor-pointer overflow-hidden rounded-full bg-surface-container-high focus:outline-none focus-visible:ring-2 focus-visible:ring-primary"
+        >
+          {!session.isLive && (
+            <div
+              className="absolute inset-y-0 left-0 bg-white/20"
+              style={{ width: `${bufferedPercent}%` }}
+            />
+          )}
+          <div
+            className="relative h-full rounded-full bg-primary transition-[width] duration-150"
+            style={{ width: `${progressPercent}%` }}
+          />
+        </div>
+        <span className="w-14 text-right font-label text-xs font-semibold text-on-surface-variant tabular-nums sm:w-16 sm:text-sm">
+          {session.isLive ? 'LIVE' : formatTimecode(duration)}
+        </span>
+      </div>
+
+      {/* Transport & Track Controls */}
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="flex flex-wrap items-center gap-2">
+          {!session.isLive && (
+            <button
+              type="button"
+              onClick={() => seekBy(-10)}
+              aria-label="Rewind 10 seconds"
+              className="inline-flex h-12 min-w-[48px] cursor-pointer items-center justify-center gap-1 rounded-full border border-outline bg-surface-container/90 px-3.5 font-label text-xs font-semibold text-on-surface transition-transform hover:scale-105 focus:outline-none focus-visible:ring-2 focus-visible:ring-primary sm:px-4 sm:text-sm"
+            >
+              <Rewind className="h-4 w-4" aria-hidden="true" />
+              <span>10s</span>
+            </button>
+          )}
+
+          <button
+            ref={playBtnRef}
+            type="button"
+            onClick={togglePlayPause}
+            aria-label={isPlaying ? 'Pause' : 'Play'}
+            className="inline-flex h-12 min-w-[108px] cursor-pointer items-center justify-center gap-2 rounded-full bg-primary px-6 font-body text-base font-semibold text-on-primary shadow-xl transition-transform hover:scale-105 focus:outline-none focus-visible:ring-4 focus-visible:ring-primary/50 sm:h-14 sm:px-8 sm:text-lg"
+          >
+            {isPlaying ? (
+              <>
+                <Pause className="h-5 w-5 fill-current" aria-hidden="true" />
+                <span>Pause</span>
+              </>
+            ) : (
+              <>
+                <Play className="h-5 w-5 fill-current" aria-hidden="true" />
+                <span>Resume</span>
+              </>
+            )}
+          </button>
+
+          {!session.isLive && (
+            <button
+              type="button"
+              onClick={() => seekBy(10)}
+              aria-label="Fast forward 10 seconds"
+              className="inline-flex h-12 min-w-[48px] cursor-pointer items-center justify-center gap-1 rounded-full border border-outline bg-surface-container/90 px-3.5 font-label text-xs font-semibold text-on-surface transition-transform hover:scale-105 focus:outline-none focus-visible:ring-2 focus-visible:ring-primary sm:px-4 sm:text-sm"
+            >
+              <span>10s</span>
+              <FastForward className="h-4 w-4" aria-hidden="true" />
+            </button>
+          )}
+
+          {session.nextEpisode && onPlayNextEpisode && (
+            <button
+              type="button"
+              onClick={() => onPlayNextEpisode(session.nextEpisode!)}
+              className="inline-flex h-12 cursor-pointer items-center gap-2 rounded-full border border-outline bg-surface-container/90 px-4 font-label text-xs font-semibold text-on-surface transition-colors hover:border-primary focus:outline-none focus-visible:ring-2 focus-visible:ring-primary sm:px-5 sm:text-sm"
+            >
+              <SkipForward className="h-4 w-4" aria-hidden="true" />
+              <span>Next Ep</span>
+            </button>
+          )}
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={() => setActiveDrawer((d) => (d === 'quality' ? null : 'quality'))}
+            className={`inline-flex h-12 cursor-pointer items-center gap-1.5 rounded-full border px-3.5 font-label text-xs font-semibold transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-primary sm:px-4 sm:text-sm ${
+              activeDrawer === 'quality'
+                ? 'border-primary bg-primary/15 text-primary'
+                : 'border-outline bg-surface-container/90 text-on-surface'
+            }`}
+          >
+            <Settings2 className="h-4 w-4" aria-hidden="true" />
+            <span>
+              {selectedQuality === -1 ? `Auto (${activeRenditionLabel})` : activeRenditionLabel}
+            </span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setActiveDrawer((d) => (d === 'audio' ? null : 'audio'))}
+            className={`inline-flex h-12 cursor-pointer items-center gap-1.5 rounded-full border px-3.5 font-label text-xs font-semibold transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-primary sm:px-4 sm:text-sm ${
+              activeDrawer === 'audio'
+                ? 'border-primary bg-primary/15 text-primary'
+                : 'border-outline bg-surface-container/90 text-on-surface'
+            }`}
+          >
+            <Volume2 className="h-4 w-4" aria-hidden="true" />
+            <span className="hidden sm:inline">Audio</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setActiveDrawer((d) => (d === 'subtitles' ? null : 'subtitles'))}
+            className={`inline-flex h-12 cursor-pointer items-center gap-1.5 rounded-full border px-3.5 font-label text-xs font-semibold transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-primary sm:px-4 sm:text-sm ${
+              subtitleMode !== 'off' || activeDrawer === 'subtitles'
+                ? 'border-primary bg-primary/15 text-primary'
+                : 'border-outline bg-surface-container/90 text-on-surface'
+            }`}
+          >
+            <Subtitles className="h-4 w-4" aria-hidden="true" />
+            <span>{subtitleMode === 'off' ? 'CC' : subtitleMode.toUpperCase()}</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={cycleAspectRatio}
+            aria-label={`Aspect ratio ${
+              aspectMode === 'auto'
+                ? `Auto ${ASPECT_LABELS[adaptiveDecision.resolvedAspectMode]}`
+                : ASPECT_LABELS[aspectMode]
+            }`}
+            className="inline-flex h-12 cursor-pointer items-center gap-1.5 rounded-full border border-outline bg-surface-container/90 px-3.5 font-label text-xs font-semibold text-on-surface transition-colors hover:border-primary focus:outline-none focus-visible:ring-2 focus-visible:ring-primary sm:px-4 sm:text-sm"
+          >
+            <Maximize2 className="h-4 w-4" aria-hidden="true" />
+            <span>
+              {aspectMode === 'auto'
+                ? `Auto (${ASPECT_LABELS[adaptiveDecision.resolvedAspectMode]})`
+                : ASPECT_LABELS[aspectMode]}
+            </span>
+          </button>
+
+          {/* Mobile Screen Lock */}
+          {!layout.isTvMode && (
+            <button
+              type="button"
+              onClick={() => {
+                setScreenLocked(true);
+                setOsdVisible(false);
+                setActiveDrawer(null);
+                setShowUnlockHint(true);
+                if (unlockHintTimerRef.current) window.clearTimeout(unlockHintTimerRef.current);
+                unlockHintTimerRef.current = window.setTimeout(() => setShowUnlockHint(false), 2600);
+              }}
+              aria-label="Lock screen controls"
+              className="inline-flex h-12 w-12 cursor-pointer items-center justify-center rounded-full border border-outline bg-surface-container/90 text-on-surface transition-colors hover:border-primary focus:outline-none focus-visible:ring-2 focus-visible:ring-primary"
+            >
+              <Lock className="h-4 w-4" aria-hidden="true" />
+            </button>
+          )}
+
+          {/* Picture-in-Picture */}
+          {canEnterPiP && (
+            <button
+              type="button"
+              onClick={() => void handleEnterPiP()}
+              aria-label="Enter Picture-in-Picture"
+              className="inline-flex h-12 w-12 cursor-pointer items-center justify-center rounded-full border border-outline bg-surface-container/90 text-on-surface transition-colors hover:border-primary focus:outline-none focus-visible:ring-2 focus-visible:ring-primary"
+            >
+              <PictureInPicture2 className="h-4 w-4" aria-hidden="true" />
+            </button>
+          )}
+
+          {/* Fullscreen / Rotate Toggle */}
+          {!layout.isTvMode && (
+            <button
+              type="button"
+              onClick={() => void handleToggleFullscreenRotate()}
+              aria-label={isFullscreen || forcedLandscape ? 'Exit fullscreen rotate' : 'Rotate to fullscreen landscape'}
+              className="inline-flex h-12 w-12 cursor-pointer items-center justify-center rounded-full border border-outline bg-surface-container/90 text-on-surface transition-colors hover:border-primary focus:outline-none focus-visible:ring-2 focus-visible:ring-primary"
+            >
+              {isFullscreen ? (
+                <Minimize2 className="h-4 w-4" aria-hidden="true" />
+              ) : (
+                <RotateCw className="h-4 w-4" aria-hidden="true" />
+              )}
+            </button>
+          )}
+
+          <button
+            type="button"
+            onClick={() => setActiveDrawer((d) => (d === 'external' ? null : 'external'))}
+            aria-label="Open in external player"
+            className={`inline-flex h-12 cursor-pointer items-center gap-1.5 rounded-full border px-3.5 font-label text-xs font-semibold transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-primary sm:px-4 sm:text-sm ${
+              activeDrawer === 'external'
+                ? 'border-primary bg-primary/15 text-primary'
+                : 'border-outline bg-surface-container/90 text-on-surface hover:border-primary'
+            }`}
+          >
+            <ExternalLink className="h-4 w-4" aria-hidden="true" />
+            <span className="hidden sm:inline">External</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              setMuted((m) => {
+                if (videoRef.current) videoRef.current.muted = !m;
+                return !m;
+              });
+            }}
+            aria-label={muted ? 'Unmute audio' : 'Mute audio'}
+            className="inline-flex h-12 w-12 cursor-pointer items-center justify-center rounded-full border border-outline bg-surface-container/90 text-on-surface transition-colors hover:border-primary focus:outline-none focus-visible:ring-2 focus-visible:ring-primary"
+          >
+            {muted ? (
+              <VolumeX className="h-5 w-5 text-on-surface-variant" aria-hidden="true" />
+            ) : (
+              <Volume2 className="h-5 w-5" aria-hidden="true" />
+            )}
+          </button>
+        </div>
+      </div>
+    </>
+  );
+
+  // Foldable Tabletop Posture: Video cleanly docked in upper half above hinge, controls & live channel switcher in lower half
+  if (isTabletop && hingeTopPx !== null && hingeBottomPx !== null) {
+    return (
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-label={`Playing ${session.title} in tabletop posture`}
+        className="fixed inset-0 z-50 flex flex-col bg-[#0B0D12] text-on-surface"
+      >
+        {/* Upper Half: Unobstructed Video Pane Above Hinge */}
+        <div
+          style={{ height: `${hingeTopPx}px`, paddingTop: 'var(--safe-top)' }}
+          className="relative w-full shrink-0 overflow-hidden bg-black"
+        >
+          <video
+            ref={videoRef}
+            poster={session.image}
+            playsInline
+            muted={muted}
+            preload="auto"
+            className={videoAspectClass}
+            style={{
+              transform: effectiveZoom > 1 ? `scale(${effectiveZoom})` : undefined,
+              filter: brightness < 0.99 ? `brightness(${brightness})` : undefined,
+            }}
+          />
+
+          {isBuffering && !streamError && (
+            <div className="pointer-events-none absolute inset-0 z-20 flex flex-col items-center justify-center gap-3">
+              <div className="relative flex h-16 w-16 items-center justify-center">
+                <div className="absolute inset-0 animate-spin rounded-full border-4 border-surface-container-high border-t-[#00D4FF] border-r-[#00FFB2]" />
+                <BreezyBrandMark size="sm" glow={false} className="border-none bg-transparent shadow-none" />
+              </div>
+              {statusNote && (
+                <span className="rounded-full border border-outline bg-surface-container/90 px-4 py-1.5 font-label text-xs font-semibold text-on-surface">
+                  {statusNote}
+                </span>
+              )}
+            </div>
+          )}
+
+          {activeCaptionText && !streamError && (
+            <div className="pointer-events-none absolute inset-x-0 bottom-3 z-20 flex justify-center px-6">
+              <span className="rounded-xl bg-black/80 px-4 py-1.5 text-center font-body text-base font-medium text-white">
+                {activeCaptionText}
+              </span>
+            </div>
+          )}
+        </div>
+
+        {/* Physical Hinge Gap */}
+        <div
+          style={{ height: `${Math.max(0, hingeBottomPx - hingeTopPx)}px` }}
+          className="w-full shrink-0 bg-black"
+          aria-hidden="true"
+        />
+
+        {/* Lower Half: Docked Controls, EPG & Quick Channel Switcher Below Hinge */}
+        <div
+          style={{
+            paddingBottom: 'calc(var(--safe-bottom) + 16px)',
+            paddingLeft: 'calc(var(--safe-left) + 20px)',
+            paddingRight: 'calc(var(--safe-right) + 20px)',
+          }}
+          className="flex min-h-0 flex-1 flex-col justify-between gap-4 overflow-y-auto border-t border-outline bg-surface-container/95 pt-4"
+        >
+          <div className="flex items-center justify-between gap-3">
+            <button
+              type="button"
+              onClick={handleExit}
+              className="inline-flex min-h-[44px] cursor-pointer items-center gap-2 rounded-full border border-outline bg-surface-container-low px-4 py-2 font-label text-sm font-semibold text-on-surface"
+            >
+              <ArrowLeft className="h-4 w-4" aria-hidden="true" />
+              <span>Back</span>
+            </button>
+
+            <div className="flex items-center gap-2">
+              <span className="rounded-full border border-primary/40 bg-primary/15 px-3 py-1 font-label text-xs font-semibold text-primary">
+                Tabletop Mode
+              </span>
+              <span className="rounded-md border border-outline bg-surface-container-high px-2.5 py-1 font-label text-xs font-semibold text-primary tabular-nums">
+                {activeRenditionLabel} · {networkProfile.mbps.toFixed(1)} Mbps
+              </span>
+            </div>
+          </div>
+
+          <div className="flex flex-col gap-3">{controlsPanelContent}</div>
+
+          {session.isLive && liveChannels.length > 0 && onSelectChannel && (
+            <div className="flex flex-col gap-2 pt-1">
+              <span className="font-label text-xs font-semibold tracking-wide text-on-surface-variant uppercase">
+                Quick Channel Switcher
+              </span>
+              <div className="flex gap-2.5 overflow-x-auto pb-1">
+                {liveChannels.slice(0, 12).map((ch) => {
+                  const isCurrent = ch.id === session.mediaId;
+                  return (
+                    <button
+                      key={ch.id}
+                      type="button"
+                      onClick={() => onSelectChannel(ch)}
+                      className={`min-h-[48px] shrink-0 cursor-pointer rounded-xl border px-3.5 py-2 text-left transition-colors ${
+                        isCurrent
+                          ? 'border-primary bg-primary/15 text-primary'
+                          : 'border-outline bg-surface-container-low text-on-surface hover:border-primary'
+                      }`}
+                    >
+                      <div className="font-label text-xs font-bold tabular-nums">
+                        CH {ch.number}
+                      </div>
+                      <div className="max-w-[140px] truncate font-body text-xs font-semibold">
+                        {ch.name}
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+        </div>
+      </div>
+    );
+  }
+
+  // Standard Full-Bleed Player (Fire TV, Compact Phones, Foldables Flat/Book, Tablets)
   return (
     <div
       role="dialog"
       aria-modal="true"
       aria-label={`Playing ${session.title}`}
-      onMouseMove={wakeOsd}
-      onClick={wakeOsd}
-      className="fixed inset-0 z-50 flex flex-col justify-between bg-black text-on-surface"
+      onMouseMove={!layout.isTouchDevice ? wakeOsd : undefined}
+      className="fixed inset-0 z-50 flex flex-col justify-between bg-black text-on-surface select-none"
     >
-      {/* Hardware-Accelerated Video Surface */}
-      <div className="pointer-events-none absolute inset-0 flex items-center justify-center overflow-hidden bg-black">
+      {/* Hardware-Accelerated Video Surface + Touch Gesture Capture Layer */}
+      <div
+        onTouchStart={handleSurfaceTouchStart}
+        onTouchMove={handleSurfaceTouchMove}
+        onTouchEnd={handleSurfaceTouchEnd}
+        onClick={() => {
+          if (!layout.isTouchDevice) {
+            if (screenLocked) {
+              wakeOsd();
+            } else {
+              setOsdVisible((v) => !v);
+            }
+          }
+        }}
+        className="absolute inset-0 flex items-center justify-center overflow-hidden bg-black touch-none"
+      >
         <video
           ref={videoRef}
           poster={session.image}
@@ -908,33 +1873,85 @@ export function PlayerOverlay({
           muted={muted}
           preload="auto"
           className={videoAspectClass}
+          style={{
+            transform: effectiveZoom > 1 ? `scale(${effectiveZoom})` : undefined,
+            filter: brightness < 0.99 ? `brightness(${brightness})` : undefined,
+          }}
         />
         <div
-          className={`absolute inset-0 bg-gradient-to-t from-surface/95 via-surface/25 to-surface/80 transition-opacity duration-200 ${
-            osdVisible || Boolean(streamError) ? 'opacity-100' : 'opacity-0'
+          className={`pointer-events-none absolute inset-0 bg-gradient-to-t from-surface/95 via-surface/25 to-surface/80 transition-opacity duration-200 ${
+            (osdVisible && !screenLocked) || Boolean(streamError) ? 'opacity-100' : 'opacity-0'
           }`}
         />
       </div>
 
-      {/* Live Buffering Spinner (ONLY shown while actively buffering) */}
+      {/* Double-Tap Seek Visual Ripple Indicator */}
+      {seekRipple && (
+        <div
+          className={`pointer-events-none absolute top-1/2 z-30 flex h-28 w-28 -translate-y-1/2 items-center justify-center rounded-full bg-primary/25 font-headline text-xl font-bold text-white ring-2 ring-primary/60 backdrop-blur-md ${
+            seekRipple.side === 'left' ? 'left-10 sm:left-20' : 'right-10 sm:right-20'
+          }`}
+        >
+          {seekRipple.label}
+        </div>
+      )}
+
+      {/* Vertical Swipe Brightness / Volume HUD */}
+      {gestureHud && (
+        <div className="pointer-events-none absolute top-1/2 left-1/2 z-30 flex -translate-x-1/2 -translate-y-1/2 items-center gap-3 rounded-full border border-primary/60 bg-surface-container/95 px-6 py-3 shadow-2xl backdrop-blur-xl">
+          {gestureHud.kind === 'brightness' ? (
+            <Sun className="h-5 w-5 text-primary" aria-hidden="true" />
+          ) : (
+            <Volume2 className="h-5 w-5 text-primary" aria-hidden="true" />
+          )}
+          <span className="font-label text-base font-bold text-on-surface tabular-nums">
+            {gestureHud.kind === 'brightness' ? 'Brightness' : 'Volume'} {gestureHud.percent}%
+          </span>
+        </div>
+      )}
+
+      {/* Screen Lock Floating Unlock Pill */}
+      {screenLocked && showUnlockHint && (
+        <div className="absolute top-1/2 left-1/2 z-40 -translate-x-1/2 -translate-y-1/2">
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              setScreenLocked(false);
+              setShowUnlockHint(false);
+              setOsdVisible(true);
+              flashSeekBadge('Screen Unlocked');
+            }}
+            className="inline-flex min-h-[52px] cursor-pointer items-center gap-2.5 rounded-full border-2 border-primary bg-surface-container/95 px-7 py-3 font-label text-base font-bold text-on-surface shadow-2xl backdrop-blur-xl"
+          >
+            <Unlock className="h-5 w-5 text-primary" aria-hidden="true" />
+            <span>Tap to Unlock</span>
+          </button>
+        </div>
+      )}
+
+      {/* Live Buffering Spinner */}
       {isBuffering && !streamError && (
         <div
           role="status"
           aria-live="polite"
           className="pointer-events-none absolute inset-0 z-20 flex flex-col items-center justify-center gap-4"
         >
-          <div className="h-14 w-14 animate-spin rounded-full border-4 border-surface-container-high border-t-primary" />
+          <div className="relative flex h-20 w-20 items-center justify-center">
+            <div className="absolute inset-0 animate-spin rounded-full border-4 border-surface-container-high border-t-[#00D4FF] border-r-[#00FFB2]" />
+            <BreezyBrandMark size="sm" glow={false} className="border-none bg-transparent shadow-none" />
+          </div>
           {statusNote && (
-            <span className="rounded-full border border-outline bg-surface-container/90 px-5 py-2 font-label text-base font-semibold text-on-surface backdrop-blur-md">
+            <span className="rounded-full border border-outline bg-surface-container/90 px-5 py-2 font-label text-sm font-semibold text-on-surface backdrop-blur-md sm:text-base">
               {statusNote}
             </span>
           )}
         </div>
       )}
 
-      {/* Transient Seek / Aspect Feedback Badge */}
-      {seekBadge && !streamError && (
-        <div className="pointer-events-none absolute top-1/2 left-1/2 z-30 -translate-x-1/2 -translate-y-1/2 rounded-full border border-primary/60 bg-surface-container/95 px-7 py-3 font-headline text-2xl font-bold text-on-surface shadow-2xl tabular-nums backdrop-blur-xl">
+      {/* Transient Seek / Aspect / Audio Feedback Badge */}
+      {seekBadge && !streamError && !gestureHud && (
+        <div className="pointer-events-none absolute top-1/2 left-1/2 z-30 -translate-x-1/2 -translate-y-1/2 rounded-full border border-primary/60 bg-surface-container/95 px-6 py-2.5 font-headline text-lg font-bold text-on-surface shadow-2xl tabular-nums backdrop-blur-xl sm:text-2xl">
           {seekBadge}
         </div>
       )}
@@ -946,16 +1963,16 @@ export function PlayerOverlay({
           className="absolute inset-0 z-30 flex items-center justify-center bg-surface/90 p-6 backdrop-blur-md"
         >
           <div className="flex max-w-xl flex-col items-center gap-5 rounded-2xl border border-outline bg-surface-container p-8 text-center shadow-2xl">
-            <h2 className="font-headline text-[28px] font-bold text-on-surface">
+            <h2 className="font-headline text-[26px] font-bold text-on-surface sm:text-[28px]">
               Stream Unavailable
             </h2>
-            <p className="font-body text-lg text-on-surface-variant">{streamError}</p>
-            <div className="flex flex-wrap items-center justify-center gap-4 pt-2">
+            <p className="font-body text-base text-on-surface-variant sm:text-lg">{streamError}</p>
+            <div className="flex flex-wrap items-center justify-center gap-3 pt-2">
               <button
                 ref={retryBtnRef}
                 type="button"
                 onClick={handleRetry}
-                className="inline-flex cursor-pointer items-center gap-2.5 rounded-full bg-primary px-7 py-3 font-body text-lg font-semibold text-on-primary shadow-xl transition-transform hover:scale-105 focus:outline-none focus-visible:ring-4 focus-visible:ring-primary/50"
+                className="inline-flex min-h-[48px] cursor-pointer items-center gap-2.5 rounded-full bg-primary px-7 py-3 font-body text-base font-semibold text-on-primary shadow-xl transition-transform hover:scale-105 focus:outline-none focus-visible:ring-4 focus-visible:ring-primary/50"
               >
                 <RefreshCw className="h-5 w-5" aria-hidden="true" />
                 <span>Retry</span>
@@ -964,7 +1981,7 @@ export function PlayerOverlay({
                 <button
                   type="button"
                   onClick={handleSwitchSource}
-                  className="inline-flex cursor-pointer items-center gap-2.5 rounded-full border border-outline bg-secondary px-7 py-3 font-body text-lg font-semibold text-on-secondary transition-transform hover:scale-105 focus:outline-none focus-visible:ring-2 focus-visible:ring-primary"
+                  className="inline-flex min-h-[48px] cursor-pointer items-center gap-2.5 rounded-full border border-outline bg-secondary px-7 py-3 font-body text-base font-semibold text-on-secondary transition-transform hover:scale-105 focus:outline-none focus-visible:ring-2 focus-visible:ring-primary"
                 >
                   <span>Switch Source</span>
                 </button>
@@ -972,7 +1989,7 @@ export function PlayerOverlay({
               <button
                 type="button"
                 onClick={() => handleLaunchExternalPlayer('vlc')}
-                className="inline-flex cursor-pointer items-center gap-2 rounded-full border border-primary/60 bg-primary/15 px-6 py-3 font-body text-lg font-semibold text-primary hover:bg-primary hover:text-on-primary focus:outline-none focus-visible:ring-2 focus-visible:ring-primary"
+                className="inline-flex min-h-[48px] cursor-pointer items-center gap-2 rounded-full border border-primary/60 bg-primary/15 px-6 py-3 font-body text-base font-semibold text-primary hover:bg-primary hover:text-on-primary focus:outline-none focus-visible:ring-2 focus-visible:ring-primary"
               >
                 <ExternalLink className="h-5 w-5" aria-hidden="true" />
                 <span>Open in VLC</span>
@@ -980,7 +1997,7 @@ export function PlayerOverlay({
               <button
                 type="button"
                 onClick={handleExit}
-                className="inline-flex cursor-pointer items-center gap-2 rounded-full border border-outline bg-surface-container-low px-6 py-3 font-body text-lg font-semibold text-on-surface-variant hover:text-on-surface focus:outline-none focus-visible:ring-2 focus-visible:ring-primary"
+                className="inline-flex min-h-[48px] cursor-pointer items-center gap-2 rounded-full border border-outline bg-surface-container-low px-6 py-3 font-body text-base font-semibold text-on-surface-variant hover:text-on-surface focus:outline-none focus-visible:ring-2 focus-visible:ring-primary"
               >
                 <span>Back</span>
               </button>
@@ -992,21 +2009,21 @@ export function PlayerOverlay({
       {/* Closed Captions / Subtitles Banner */}
       {activeCaptionText && !streamError && (
         <div
-          className={`pointer-events-none fixed inset-x-0 z-20 flex justify-center px-8 transition-all duration-200 ${
-            osdVisible ? 'bottom-52 lg:bottom-56' : 'bottom-12'
+          className={`pointer-events-none fixed inset-x-0 z-20 flex justify-center px-6 transition-all duration-200 ${
+            osdVisible && !screenLocked ? 'bottom-52 lg:bottom-56' : 'bottom-12'
           }`}
         >
-          <span className="max-w-3xl rounded-xl bg-black/80 px-5 py-2.5 text-center font-body text-xl font-medium text-white shadow-lg lg:text-2xl">
+          <span className="max-w-3xl rounded-xl bg-black/80 px-5 py-2.5 text-center font-body text-lg font-medium text-white shadow-lg lg:text-2xl">
             {activeCaptionText}
           </span>
         </div>
       )}
 
       {/* Up Next Auto-Play Countdown Card */}
-      {upNextCountdown !== null && session.nextEpisode && !streamError && (
+      {upNextCountdown !== null && session.nextEpisode && !streamError && !screenLocked && (
         <aside
           aria-label="Up Next Episode"
-          className="fixed right-8 bottom-48 z-30 flex w-[360px] flex-col gap-4 rounded-2xl border-2 border-primary bg-surface-container/95 p-5 shadow-2xl backdrop-blur-xl lg:right-20 lg:bottom-52"
+          className="fixed right-5 bottom-44 z-30 flex w-[320px] flex-col gap-4 rounded-2xl border-2 border-primary bg-surface-container/95 p-4 shadow-2xl backdrop-blur-xl sm:right-8 sm:w-[360px] sm:p-5 lg:right-20 lg:bottom-52"
         >
           <div className="flex items-center justify-between gap-2">
             <span className="font-label text-xs font-bold tracking-wider text-primary uppercase">
@@ -1024,7 +2041,7 @@ export function PlayerOverlay({
               className="h-16 w-28 shrink-0 rounded-lg object-cover"
             />
             <div className="min-w-0">
-              <div className="truncate font-headline text-lg font-semibold text-on-surface">
+              <div className="truncate font-headline text-base font-semibold text-on-surface sm:text-lg">
                 {session.nextEpisode.title}
               </div>
               <div className="font-body text-sm text-on-surface-variant">
@@ -1036,7 +2053,7 @@ export function PlayerOverlay({
             <button
               type="button"
               onClick={() => onPlayNextEpisode?.(session.nextEpisode!)}
-              className="inline-flex flex-1 cursor-pointer items-center justify-center gap-2 rounded-full bg-primary py-2.5 font-label text-sm font-semibold text-on-primary focus:outline-none focus-visible:ring-2 focus-visible:ring-primary"
+              className="inline-flex min-h-[44px] flex-1 cursor-pointer items-center justify-center gap-2 rounded-full bg-primary py-2.5 font-label text-sm font-semibold text-on-primary focus:outline-none focus-visible:ring-2 focus-visible:ring-primary"
             >
               <SkipForward className="h-4 w-4" aria-hidden="true" />
               <span>Play Next Now</span>
@@ -1047,7 +2064,7 @@ export function PlayerOverlay({
                 setUpNextCountdown(null);
                 setUpNextDismissed(true);
               }}
-              className="cursor-pointer rounded-full border border-outline bg-surface-container-high px-4 py-2.5 font-label text-sm font-semibold text-on-surface-variant hover:text-on-surface focus:outline-none focus-visible:ring-2 focus-visible:ring-primary"
+              className="min-h-[44px] cursor-pointer rounded-full border border-outline bg-surface-container-high px-4 py-2.5 font-label text-sm font-semibold text-on-surface-variant hover:text-on-surface focus:outline-none focus-visible:ring-2 focus-visible:ring-primary"
             >
               Cancel
             </button>
@@ -1055,36 +2072,42 @@ export function PlayerOverlay({
         </aside>
       )}
 
-      {/* Top OSD Bar */}
+      {/* Top OSD Bar with Safe Edge Insets */}
       <div
-        className={`relative z-20 flex items-center justify-between gap-4 px-8 py-6 transition-opacity duration-200 lg:px-20 lg:py-10 ${
-          osdVisible ? 'opacity-100' : 'pointer-events-none opacity-0'
+        style={{
+          paddingTop: 'calc(var(--safe-top) + 16px)',
+          paddingLeft: 'calc(var(--safe-left) + 20px)',
+          paddingRight: 'calc(var(--safe-right) + 20px)',
+        }}
+        className={`relative z-20 flex items-center justify-between gap-3 pb-4 transition-opacity duration-200 lg:px-20 lg:py-10 ${
+          osdVisible && !screenLocked ? 'opacity-100' : 'pointer-events-none opacity-0'
         }`}
       >
         <button
           type="button"
           onClick={handleExit}
-          className="inline-flex cursor-pointer items-center gap-2.5 rounded-full border border-outline bg-surface-container/90 px-6 py-2.5 font-body text-lg font-semibold text-on-surface backdrop-blur-md transition-transform duration-150 hover:scale-105 focus:outline-none focus-visible:ring-2 focus-visible:ring-primary"
+          className="inline-flex min-h-[48px] cursor-pointer items-center gap-2 rounded-full border border-outline bg-surface-container/90 px-5 py-2.5 font-body text-base font-semibold text-on-surface backdrop-blur-md transition-transform duration-150 hover:scale-105 focus:outline-none focus-visible:ring-2 focus-visible:ring-primary sm:px-6 sm:text-lg"
         >
           <ArrowLeft className="h-5 w-5" aria-hidden="true" />
           <span>Back</span>
         </button>
 
-        <div className="flex flex-wrap items-center gap-3">
+        <div className="flex flex-wrap items-center justify-end gap-2 sm:gap-3">
           {session.isLive && (
-            <span className="inline-flex items-center gap-2 rounded-full border border-outline bg-surface-container/90 px-4 py-1.5 font-label text-sm font-semibold text-on-surface">
+            <span className="inline-flex items-center gap-2 rounded-full border border-outline bg-surface-container/90 px-3.5 py-1.5 font-label text-xs font-semibold text-on-surface sm:text-sm">
               <span className="h-2.5 w-2.5 rounded-full bg-live" aria-hidden="true" />
               LIVE
             </span>
           )}
-          <span className="rounded-md border border-outline bg-surface-container-high/90 px-3 py-1.5 font-label text-sm font-semibold text-primary tabular-nums">
+          <span className="rounded-md border border-outline bg-surface-container-high/90 px-3 py-1.5 font-label text-xs font-semibold text-primary tabular-nums sm:text-sm">
             {activeRenditionLabel} · {networkProfile.mbps.toFixed(1)} Mbps
+            {networkProfile.isMetered ? ' · Cell' : ''}
           </span>
           {session.sources.length > 1 && (
             <button
               type="button"
               onClick={handleSwitchSource}
-              className="cursor-pointer rounded-full border border-outline bg-surface-container/90 px-4 py-1.5 font-label text-sm font-semibold text-on-surface-variant hover:border-primary hover:text-on-surface focus:outline-none focus-visible:ring-2 focus-visible:ring-primary"
+              className="min-h-[44px] cursor-pointer rounded-full border border-outline bg-surface-container/90 px-3.5 py-1.5 font-label text-xs font-semibold text-on-surface-variant hover:border-primary hover:text-on-surface focus:outline-none focus-visible:ring-2 focus-visible:ring-primary sm:px-4 sm:text-sm"
             >
               Source {sourceIndex + 1}/{session.sources.length}
             </button>
@@ -1092,340 +2115,18 @@ export function PlayerOverlay({
         </div>
       </div>
 
-      {/* Bottom OSD Controls + Track Drawers */}
+      {/* Bottom OSD Controls + Track Drawers with Safe Edge Insets */}
       <div
-        className={`relative z-20 flex flex-col gap-4 px-8 py-7 transition-opacity duration-200 lg:px-20 lg:py-10 ${
-          osdVisible ? 'opacity-100' : 'pointer-events-none opacity-0'
+        style={{
+          paddingBottom: 'calc(var(--safe-bottom) + 18px)',
+          paddingLeft: 'calc(var(--safe-left) + 20px)',
+          paddingRight: 'calc(var(--safe-right) + 20px)',
+        }}
+        className={`relative z-20 flex flex-col gap-3.5 pt-4 transition-opacity duration-200 lg:px-20 lg:py-10 ${
+          osdVisible && !screenLocked ? 'opacity-100' : 'pointer-events-none opacity-0'
         }`}
       >
-        {/* Contextual Track & External Player Drawer */}
-        {activeDrawer && (
-          <div className="self-end rounded-2xl border border-outline bg-surface-container/95 p-4 shadow-2xl backdrop-blur-xl">
-            <div className="mb-3 font-label text-sm font-semibold text-on-surface-variant uppercase">
-              {activeDrawer === 'quality'
-                ? `Video Quality · ${displayProfile.deviceClass} (${displayProfile.resolutionLabel}) · ${networkProfile.mbps.toFixed(1)} Mbps`
-                : activeDrawer === 'audio'
-                  ? 'Audio Track'
-                  : activeDrawer === 'external'
-                    ? 'Open in External Player (Android TV ACTION_VIEW)'
-                    : 'Subtitles & Captions'}
-            </div>
-            {activeDrawer === 'quality' && (
-              <div className="mb-3 font-body text-xs text-primary">
-                Smart Auto cap: {adaptiveDecision.targetLabel} ({networkProfile.tierLabel}) · Buffer{' '}
-                {adaptiveDecision.recommendedBufferSec}s
-              </div>
-            )}
-            <div className="flex flex-wrap gap-2">
-              {activeDrawer === 'quality' &&
-                qualityOptions.map((opt) => (
-                  <button
-                    key={opt.levelIndex}
-                    type="button"
-                    onClick={() => handleSelectQuality(opt.levelIndex)}
-                    className={`cursor-pointer rounded-full px-4 py-2 font-label text-sm font-semibold focus:outline-none focus-visible:ring-2 focus-visible:ring-primary ${
-                      selectedQuality === opt.levelIndex
-                        ? 'bg-primary text-on-primary'
-                        : 'border border-outline bg-surface-container-low text-on-surface hover:border-primary'
-                    }`}
-                  >
-                    {opt.levelIndex === -1
-                      ? `Auto (${adaptiveDecision.targetLabel})`
-                      : opt.label}
-                  </button>
-                ))}
-
-              {activeDrawer === 'audio' &&
-                audioOptions.map((opt) => (
-                  <button
-                    key={opt.trackIndex}
-                    type="button"
-                    onClick={() => handleSelectAudio(opt.trackIndex)}
-                    className={`cursor-pointer rounded-full px-4 py-2 font-label text-sm font-semibold focus:outline-none focus-visible:ring-2 focus-visible:ring-primary ${
-                      selectedAudio === opt.trackIndex
-                        ? 'bg-primary text-on-primary'
-                        : 'border border-outline bg-surface-container-low text-on-surface hover:border-primary'
-                    }`}
-                  >
-                    {opt.label}
-                  </button>
-                ))}
-
-              {activeDrawer === 'subtitles' &&
-                ([
-                  { id: 'off', label: 'Off' },
-                  { id: 'en', label: 'English CC' },
-                  { id: 'es', label: 'Español' },
-                ] as const).map((opt) => (
-                  <button
-                    key={opt.id}
-                    type="button"
-                    onClick={() => handleSelectSubtitle(opt.id)}
-                    className={`cursor-pointer rounded-full px-4 py-2 font-label text-sm font-semibold focus:outline-none focus-visible:ring-2 focus-visible:ring-primary ${
-                      subtitleMode === opt.id
-                        ? 'bg-primary text-on-primary'
-                        : 'border border-outline bg-surface-container-low text-on-surface hover:border-primary'
-                    }`}
-                  >
-                    {opt.label}
-                  </button>
-                ))}
-
-              {activeDrawer === 'external' && (
-                <>
-                  {EXTERNAL_PLAYERS.map((player) => (
-                    <button
-                      key={player.id}
-                      type="button"
-                      onClick={() => handleLaunchExternalPlayer(player.id)}
-                      className="inline-flex cursor-pointer items-center gap-2 rounded-full border border-outline bg-surface-container-low px-4 py-2 font-label text-sm font-semibold text-on-surface hover:border-primary hover:bg-primary hover:text-on-primary focus:outline-none focus-visible:ring-2 focus-visible:ring-primary"
-                    >
-                      <ExternalLink className="h-4 w-4" aria-hidden="true" />
-                      <span>{player.name}</span>
-                    </button>
-                  ))}
-                  <button
-                    type="button"
-                    onClick={handleCopyStreamUrl}
-                    className="inline-flex cursor-pointer items-center gap-2 rounded-full border border-outline bg-surface-container-high px-4 py-2 font-label text-sm font-semibold text-on-surface-variant hover:border-primary hover:text-on-surface focus:outline-none focus-visible:ring-2 focus-visible:ring-primary"
-                  >
-                    <Copy className="h-4 w-4" aria-hidden="true" />
-                    <span>Copy Stream URL</span>
-                  </button>
-                </>
-              )}
-            </div>
-          </div>
-        )}
-
-        <div className="flex flex-col gap-1">
-          <h2 className="font-display text-[28px] font-bold text-on-surface lg:text-[40px]">
-            {session.title}
-          </h2>
-          <p className="font-body text-base text-on-surface-variant lg:text-lg">
-            {session.subtitle}
-          </p>
-        </div>
-
-        {/* Interactive Scrubber with Buffered Range */}
-        <div className="flex items-center gap-4">
-          <span className="w-16 font-label text-sm font-semibold text-on-surface tabular-nums">
-            {session.isLive ? 'LIVE' : formatTimecode(currentTime)}
-          </span>
-          <div
-            role="slider"
-            tabIndex={session.isLive ? -1 : 0}
-            aria-label="Playback position"
-            aria-valuemin={0}
-            aria-valuemax={Math.round(duration)}
-            aria-valuenow={Math.round(currentTime)}
-            onClick={(e) => {
-              if (session.isLive || !videoRef.current || duration <= 0) return;
-              const rect = e.currentTarget.getBoundingClientRect();
-              const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
-              const nextTime = ratio * duration;
-              videoRef.current.currentTime = nextTime;
-              setCurrentTime(nextTime);
-              flashSeekBadge(formatTimecode(nextTime));
-            }}
-            className="relative h-2.5 flex-1 cursor-pointer overflow-hidden rounded-full bg-surface-container-high focus:outline-none focus-visible:ring-2 focus-visible:ring-primary"
-          >
-            {!session.isLive && (
-              <div
-                className="absolute inset-y-0 left-0 bg-white/20"
-                style={{ width: `${bufferedPercent}%` }}
-              />
-            )}
-            <div
-              className="relative h-full rounded-full bg-primary transition-[width] duration-150"
-              style={{ width: `${progressPercent}%` }}
-            />
-          </div>
-          <span className="w-16 text-right font-label text-sm font-semibold text-on-surface-variant tabular-nums">
-            {session.isLive ? 'LIVE' : formatTimecode(duration)}
-          </span>
-        </div>
-
-        {/* Transport & Track Controls */}
-        <div className="flex flex-wrap items-center justify-between gap-4">
-          <div className="flex flex-wrap items-center gap-2.5">
-            {!session.isLive && (
-              <>
-                <button
-                  type="button"
-                  onClick={() => seekBy(-30)}
-                  aria-label="Rewind 30 seconds"
-                  className="inline-flex h-12 cursor-pointer items-center gap-1 rounded-full border border-outline bg-surface-container/90 px-4 font-label text-sm font-semibold text-on-surface transition-transform hover:scale-105 focus:outline-none focus-visible:ring-2 focus-visible:ring-primary"
-                >
-                  <Rewind className="h-4 w-4" aria-hidden="true" />
-                  <span>30s</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => seekBy(-10)}
-                  aria-label="Rewind 10 seconds"
-                  className="inline-flex h-12 cursor-pointer items-center gap-1 rounded-full border border-outline bg-surface-container/90 px-4 font-label text-sm font-semibold text-on-surface transition-transform hover:scale-105 focus:outline-none focus-visible:ring-2 focus-visible:ring-primary"
-                >
-                  <Rewind className="h-4 w-4" aria-hidden="true" />
-                  <span>10s</span>
-                </button>
-              </>
-            )}
-
-            <button
-              ref={playBtnRef}
-              type="button"
-              onClick={togglePlayPause}
-              aria-label={isPlaying ? 'Pause' : 'Play'}
-              className="inline-flex h-14 cursor-pointer items-center gap-2.5 rounded-full bg-primary px-8 font-body text-lg font-semibold text-on-primary shadow-xl transition-transform hover:scale-105 focus:outline-none focus-visible:ring-4 focus-visible:ring-primary/50"
-            >
-              {isPlaying ? (
-                <>
-                  <Pause className="h-5 w-5 fill-current" aria-hidden="true" />
-                  <span>Pause</span>
-                </>
-              ) : (
-                <>
-                  <Play className="h-5 w-5 fill-current" aria-hidden="true" />
-                  <span>Resume</span>
-                </>
-              )}
-            </button>
-
-            {!session.isLive && (
-              <>
-                <button
-                  type="button"
-                  onClick={() => seekBy(10)}
-                  aria-label="Fast forward 10 seconds"
-                  className="inline-flex h-12 cursor-pointer items-center gap-1 rounded-full border border-outline bg-surface-container/90 px-4 font-label text-sm font-semibold text-on-surface transition-transform hover:scale-105 focus:outline-none focus-visible:ring-2 focus-visible:ring-primary"
-                >
-                  <span>10s</span>
-                  <FastForward className="h-4 w-4" aria-hidden="true" />
-                </button>
-                <button
-                  type="button"
-                  onClick={() => seekBy(30)}
-                  aria-label="Fast forward 30 seconds"
-                  className="inline-flex h-12 cursor-pointer items-center gap-1 rounded-full border border-outline bg-surface-container/90 px-4 font-label text-sm font-semibold text-on-surface transition-transform hover:scale-105 focus:outline-none focus-visible:ring-2 focus-visible:ring-primary"
-                >
-                  <span>30s</span>
-                  <FastForward className="h-4 w-4" aria-hidden="true" />
-                </button>
-              </>
-            )}
-
-            {session.nextEpisode && onPlayNextEpisode && (
-              <button
-                type="button"
-                onClick={() => onPlayNextEpisode(session.nextEpisode!)}
-                className="inline-flex h-12 cursor-pointer items-center gap-2 rounded-full border border-outline bg-surface-container/90 px-5 font-label text-sm font-semibold text-on-surface transition-colors hover:border-primary focus:outline-none focus-visible:ring-2 focus-visible:ring-primary"
-              >
-                <SkipForward className="h-4 w-4" aria-hidden="true" />
-                <span>Next Episode</span>
-              </button>
-            )}
-          </div>
-
-          <div className="flex flex-wrap items-center gap-2.5">
-            <button
-              type="button"
-              onClick={() =>
-                setActiveDrawer((d) => (d === 'quality' ? null : 'quality'))
-              }
-              className={`inline-flex h-12 cursor-pointer items-center gap-2 rounded-full border px-4 font-label text-sm font-semibold transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-primary ${
-                activeDrawer === 'quality'
-                  ? 'border-primary bg-primary/15 text-primary'
-                  : 'border-outline bg-surface-container/90 text-on-surface'
-              }`}
-            >
-              <Settings2 className="h-4 w-4" aria-hidden="true" />
-              <span>
-                {selectedQuality === -1 ? `Auto (${activeRenditionLabel})` : activeRenditionLabel}
-              </span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => setActiveDrawer((d) => (d === 'audio' ? null : 'audio'))}
-              className={`inline-flex h-12 cursor-pointer items-center gap-2 rounded-full border px-4 font-label text-sm font-semibold transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-primary ${
-                activeDrawer === 'audio'
-                  ? 'border-primary bg-primary/15 text-primary'
-                  : 'border-outline bg-surface-container/90 text-on-surface'
-              }`}
-            >
-              <Volume2 className="h-4 w-4" aria-hidden="true" />
-              <span>Audio</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() =>
-                setActiveDrawer((d) => (d === 'subtitles' ? null : 'subtitles'))
-              }
-              className={`inline-flex h-12 cursor-pointer items-center gap-2 rounded-full border px-4 font-label text-sm font-semibold transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-primary ${
-                subtitleMode !== 'off' || activeDrawer === 'subtitles'
-                  ? 'border-primary bg-primary/15 text-primary'
-                  : 'border-outline bg-surface-container/90 text-on-surface'
-              }`}
-            >
-              <Subtitles className="h-4 w-4" aria-hidden="true" />
-              <span>{subtitleMode === 'off' ? 'CC Off' : subtitleMode.toUpperCase()}</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={cycleAspectRatio}
-              aria-label={`Aspect ratio ${
-                aspectMode === 'auto'
-                  ? `Auto ${ASPECT_LABELS[adaptiveDecision.resolvedAspectMode]}`
-                  : ASPECT_LABELS[aspectMode]
-              }`}
-              className="inline-flex h-12 cursor-pointer items-center gap-2 rounded-full border border-outline bg-surface-container/90 px-4 font-label text-sm font-semibold text-on-surface transition-colors hover:border-primary focus:outline-none focus-visible:ring-2 focus-visible:ring-primary"
-            >
-              <Maximize2 className="h-4 w-4" aria-hidden="true" />
-              <span>
-                {aspectMode === 'auto'
-                  ? `Auto (${ASPECT_LABELS[adaptiveDecision.resolvedAspectMode]})`
-                  : ASPECT_LABELS[aspectMode]}
-              </span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() =>
-                setActiveDrawer((d) => (d === 'external' ? null : 'external'))
-              }
-              aria-label="Open in external player"
-              className={`inline-flex h-12 cursor-pointer items-center gap-2 rounded-full border px-4 font-label text-sm font-semibold transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-primary ${
-                activeDrawer === 'external'
-                  ? 'border-primary bg-primary/15 text-primary'
-                  : 'border-outline bg-surface-container/90 text-on-surface hover:border-primary'
-              }`}
-            >
-              <ExternalLink className="h-4 w-4" aria-hidden="true" />
-              <span>External</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => {
-                setMuted((m) => {
-                  if (videoRef.current) videoRef.current.muted = !m;
-                  return !m;
-                });
-              }}
-              aria-label={muted ? 'Unmute audio' : 'Mute audio'}
-              className="inline-flex h-12 w-12 cursor-pointer items-center justify-center rounded-full border border-outline bg-surface-container/90 text-on-surface transition-colors hover:border-primary focus:outline-none focus-visible:ring-2 focus-visible:ring-primary"
-            >
-              {muted ? (
-                <VolumeX className="h-5 w-5 text-on-surface-variant" aria-hidden="true" />
-              ) : (
-                <Volume2 className="h-5 w-5" aria-hidden="true" />
-              )}
-            </button>
-          </div>
-        </div>
+        {controlsPanelContent}
       </div>
     </div>
   );

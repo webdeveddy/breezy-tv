@@ -5,13 +5,15 @@ import {
   getMediaById,
   type MediaTitle,
 } from '../data/catalog';
+import type { AdaptiveLayoutState } from '../services/windowClassEngine';
 
 interface SeriesViewProps {
+  layout: AdaptiveLayoutState;
   onOpenDetail: (id: string) => void;
   onPlayMedia: (item: MediaTitle) => void;
 }
 
-export function SeriesView({ onOpenDetail, onPlayMedia }: SeriesViewProps) {
+export function SeriesView({ layout, onOpenDetail, onPlayMedia }: SeriesViewProps) {
   const featured = getMediaById('solaris-drift')!;
   const activeSeries = ACTIVE_SERIES_IDS.map((id) => getMediaById(id)).filter(
     (s): s is MediaTitle => Boolean(s)
@@ -86,7 +88,12 @@ export function SeriesView({ onOpenDetail, onPlayMedia }: SeriesViewProps) {
           </span>
         </div>
 
-        <div className="grid grid-cols-1 gap-6 sm:grid-cols-2 lg:grid-cols-4">
+        <div
+          className="grid gap-5 sm:gap-6"
+          style={{
+            gridTemplateColumns: `repeat(${layout.cardColumns}, minmax(0, 1fr))`,
+          }}
+        >
           {activeSeries.map((show, idx) => {
             const isFirst = idx === 0;
             const cw = show.continueWatching;
@@ -144,7 +151,12 @@ export function SeriesView({ onOpenDetail, onPlayMedia }: SeriesViewProps) {
           Top Original Series
         </h2>
 
-        <div className="grid grid-cols-2 gap-6 lg:grid-cols-4">
+        <div
+          className="grid gap-5 sm:gap-6"
+          style={{
+            gridTemplateColumns: `repeat(${Math.max(2, layout.cardColumns)}, minmax(0, 1fr))`,
+          }}
+        >
           {topOriginals.map((show) => (
             <button
               key={show.id}

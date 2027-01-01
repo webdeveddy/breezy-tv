@@ -9,6 +9,7 @@
   --color-surface-container-high: #222836;
   --color-primary: #00d4ff;
   --color-on-primary: #001f27;
+  --color-accent-teal: #00ffb2;
   --color-secondary: #1e2430;
   --color-on-secondary: #ffffff;
   --color-outline: #2e3545;
@@ -63,6 +64,43 @@
     rgba(0, 212, 255, 0.1),
     transparent 55%
   );
+}
+
+:root {
+  --native-inset-top: 0px;
+  --native-inset-right: 0px;
+  --native-inset-bottom: 0px;
+  --native-inset-left: 0px;
+  --safe-top: max(env(safe-area-inset-top, 0px), var(--native-inset-top));
+  --safe-right: max(env(safe-area-inset-right, 0px), var(--native-inset-right));
+  --safe-bottom: max(env(safe-area-inset-bottom, 0px), var(--native-inset-bottom));
+  --safe-left: max(env(safe-area-inset-left, 0px), var(--native-inset-left));
+}
+
+.safe-edge-root {
+  padding-top: var(--safe-top);
+  padding-right: var(--safe-right);
+  padding-left: var(--safe-left);
+}
+
+.safe-bottom-bar {
+  padding-bottom: max(0.5rem, var(--safe-bottom));
+}
+
+/* Low-RAM / Budget GPU resilience: disable expensive real-time backdrop blurs & heavy glow shaders */
+.low-ram-mode .backdrop-blur-xl,
+.low-ram-mode .backdrop-blur-md,
+.low-ram-mode .backdrop-blur-sm {
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+}
+
+.low-ram-mode .tv-focus-card {
+  box-shadow: 0 0 0 3px #00d4ff !important;
+}
+
+.low-ram-mode .ambient-bleed {
+  display: none;
 }
 
 @media (prefers-reduced-motion: reduce) {

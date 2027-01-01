@@ -163,16 +163,16 @@ export function UpdatesSettingsPanel({
             <h2 className="font-headline text-[24px] font-bold text-on-surface">
               GitHub Atomic Updater
             </h2>
-            <span className="rounded-md border border-primary/40 bg-primary/15 px-2.5 py-0.5 font-label text-xs font-semibold text-primary">
-              Manual Only
+            <span className="font-label text-xs font-semibold text-accent-teal">
+              · Manual Only
             </span>
           </div>
-          <p className="font-body text-base text-on-surface-variant">
+          <p className="font-body text-base text-on-surface-variant tabular-nums">
             Repository: <span className="font-semibold text-on-surface">webdeveddy/breezy-tv</span> ·
             Installed v{manifest?.installedVersion ?? '4.2.0'} · {syncedFileCount} synced files
           </p>
           <p className="font-body text-xs text-on-surface-variant">
-            Click Check for Updates as often as needed—never polls automatically in the background.
+            Click Check GitHub for Updates as often as needed—never polls automatically in the background.
             {manifest?.lastCheckedAt
               ? ` Last checked ${new Date(manifest.lastCheckedAt).toLocaleString()}.`
               : ' Ready for your first manual check.'}
@@ -186,7 +186,7 @@ export function UpdatesSettingsPanel({
           className="inline-flex cursor-pointer items-center justify-center gap-2.5 rounded-full bg-primary px-7 py-3.5 font-body text-lg font-semibold text-on-primary shadow-xl transition-transform hover:scale-105 focus:outline-none focus-visible:ring-4 focus-visible:ring-primary/50 disabled:opacity-60 whitespace-nowrap"
         >
           <RefreshCw className={`h-5 w-5 ${checking ? 'animate-spin' : ''}`} aria-hidden="true" />
-          <span>{checking ? 'Scanning Repo...' : 'Check for Updates'}</span>
+          <span>{checking ? 'Scanning Repo...' : 'Check GitHub for Updates'}</span>
         </button>
       </section>
 

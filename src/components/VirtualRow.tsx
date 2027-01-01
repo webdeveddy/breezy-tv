@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type ReactNode } from 'react';
+import { useEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react';
 
 interface VirtualRowProps<T> {
   items: T[];
@@ -6,6 +6,7 @@ interface VirtualRowProps<T> {
   gapPx?: number;
   overscan?: number;
   className?: string;
+  style?: CSSProperties;
   renderItem: (item: T, index: number) => ReactNode;
   getKey: (item: T, index: number) => string;
 }
@@ -21,6 +22,7 @@ export function VirtualRow<T>({
   gapPx = 20,
   overscan = 3,
   className = '',
+  style,
   renderItem,
   getKey,
 }: VirtualRowProps<T>) {
@@ -55,7 +57,7 @@ export function VirtualRow<T>({
 
   if (!shouldVirtualize) {
     return (
-      <div className={className} style={{ contentVisibility: 'auto' }}>
+      <div className={className} style={{ contentVisibility: 'auto', ...style }}>
         {items.map((item, idx) => (
           <div key={getKey(item, idx)}>{renderItem(item, idx)}</div>
         ))}

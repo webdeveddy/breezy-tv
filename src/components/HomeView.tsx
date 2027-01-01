@@ -12,10 +12,13 @@ import {
   formatRemainingTime,
   type WatchProgressMap,
 } from '../services/playbackStore';
+import { BreezyBrandLockup } from './BreezyBrandLogo';
 import { TvImage } from './TvImage';
 import { VirtualRow } from './VirtualRow';
+import type { AdaptiveLayoutState } from '../services/windowClassEngine';
 
 interface HomeViewProps {
+  layout: AdaptiveLayoutState;
   favoriteIds: string[];
   watchProgress: WatchProgressMap;
   onToggleFavorite: (id: string, label: string) => void;
@@ -26,6 +29,7 @@ interface HomeViewProps {
 }
 
 export function HomeView({
+  layout,
   favoriteIds,
   watchProgress,
   onToggleFavorite,
@@ -87,14 +91,21 @@ export function HomeView({
   const isHeroSaved = favoriteIds.includes(heroItem.id);
 
   return (
-    <div className="relative flex flex-1 min-w-0 flex-col justify-between gap-10">
+    <div className="relative flex flex-1 min-w-0 flex-col justify-between gap-8">
+      {/* Brand Header (hidden on Compact phones where MobileTopBar displays it) */}
+      {!layout.useBottomNav && (
+        <header className="flex items-center justify-between gap-6">
+          <BreezyBrandLockup size="md" />
+        </header>
+      )}
+
       {/* Upper Full-Bleed Hero Showcase */}
       <section
         aria-label="Featured Title"
-        className="relative flex max-w-3xl flex-col justify-end gap-4 pt-2 pb-2 lg:min-h-[340px]"
+        className="relative flex max-w-3xl flex-col justify-end gap-4 pt-1 pb-2 lg:min-h-[310px]"
       >
         <div className="flex items-center gap-3">
-          <span className="font-label text-sm font-semibold tracking-[0.14em] text-primary uppercase">
+          <span className="font-label text-sm font-semibold tracking-[0.08em] text-primary">
             {heroItem.kicker}
           </span>
         </div>
@@ -103,17 +114,15 @@ export function HomeView({
           {heroItem.title}
         </h1>
 
-        {/* 1-Line Metadata Bar */}
+        {/* 1-Line Clean Metadata Bar */}
         <div className="flex flex-wrap items-center gap-x-3 gap-y-2 font-label text-base font-semibold text-on-surface-variant tabular-nums lg:text-[20px]">
           <span>{heroItem.year}</span>
-          <span aria-hidden="true">•</span>
+          <span aria-hidden="true">·</span>
           <span>{heroItem.rating}</span>
-          <span aria-hidden="true">•</span>
+          <span aria-hidden="true">·</span>
           <span>{heroItem.duration}</span>
-          <span aria-hidden="true">•</span>
-          <span className="rounded-md border border-outline bg-surface-container-high px-2.5 py-0.5 text-sm font-semibold text-on-surface">
-            {heroItem.quality}
-          </span>
+          <span aria-hidden="true">·</span>
+          <span className="text-accent-teal">{heroItem.quality}</span>
         </div>
 
         {/* 2-Line Synopsis */}
@@ -166,7 +175,10 @@ export function HomeView({
           <VirtualRow
             items={continueWatching}
             itemWidthPx={320}
-            className="grid grid-cols-1 items-start gap-6 pt-1 sm:grid-cols-2 lg:grid-cols-4"
+            className="grid items-start gap-5 pt-1"
+            style={{
+              gridTemplateColumns: `repeat(${layout.cardColumns}, minmax(0, 1fr))`,
+            }}
             getKey={(entry) => entry.item.id}
             renderItem={({ item, progress, timeLeft }) => {
               const isHighlighted = focusedCwId === item.id;
@@ -234,7 +246,10 @@ export function HomeView({
           <VirtualRow
             items={trending}
             itemWidthPx={210}
-            className="grid grid-cols-2 gap-5 sm:grid-cols-3 lg:grid-cols-6"
+            className="grid gap-4 sm:gap-5"
+            style={{
+              gridTemplateColumns: `repeat(${layout.posterColumns}, minmax(0, 1fr))`,
+            }}
             getKey={(item) => item.id}
             renderItem={(item) => (
               <button
@@ -274,7 +289,12 @@ export function HomeView({
           >
             Live Channels
           </h2>
-          <div className="grid grid-cols-1 gap-5 sm:grid-cols-2 lg:grid-cols-4">
+          <div
+            className="grid gap-4 sm:gap-5"
+            style={{
+              gridTemplateColumns: `repeat(${layout.cardColumns}, minmax(0, 1fr))`,
+            }}
+          >
             {LIVE_CHANNELS.map((ch) => (
               <button
                 key={ch.id}

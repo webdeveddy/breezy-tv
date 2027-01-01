@@ -98,11 +98,15 @@ export interface LiveChannel {
   programs: EpgProgram[];
 }
 
+export type CellularQualityCap = 'auto' | 'unlimited' | '720p' | '480p';
+
 export interface SettingsState {
   hdrStreaming: boolean;
   autoResolution: boolean;
   autoAspectRatio: boolean;
   autoStreamSpeed: boolean;
+  cellularQualityCap: CellularQualityCap;
+  warnOnMobileData: boolean;
   autoplayNext: boolean;
   matchFrameRate: boolean;
   dolbyAtmos: boolean;
@@ -679,6 +683,8 @@ export const DEFAULT_SETTINGS: SettingsState = {
   autoResolution: true,
   autoAspectRatio: true,
   autoStreamSpeed: true,
+  cellularQualityCap: '720p',
+  warnOnMobileData: true,
   autoplayNext: true,
   matchFrameRate: false,
   dolbyAtmos: true,

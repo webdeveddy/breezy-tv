@@ -1,5 +1,7 @@
+import { readNativeDeviceInfo } from './windowClassEngine';
+
 export type AutoAspectResolution = 'fit' | 'fill';
-export type AspectMode = 'auto' | 'fit' | 'fill' | '16:9' | 'stretch';
+export type AspectMode = 'auto' | 'fit' | 'fill' | 'zoom' | '16:9' | 'stretch';
 
 export type StreamSpeedTier = 'ultra-4k' | 'full-hd' | 'hd' | 'sd-saver';
 
@@ -25,6 +27,7 @@ export interface NetworkSpeedProfile {
   recommendedBufferSec: number;
   abrBandwidthFactor: number;
   effectiveType: string;
+  isMetered: boolean;
   source: 'hls-live' | 'network-api' | 'probe' | 'default';
 }
 
@@ -38,6 +41,7 @@ export interface AdaptiveStreamDecision {
 }
 
 interface NetworkInformationLike extends EventTarget {
+  type?: string;
   downlink?: number;
   effectiveType?: string;
   rtt?: number;
@@ -54,13 +58,28 @@ function getNavigatorConnection(): NetworkInformationLike | null {
   return nav.connection ?? nav.mozConnection ?? nav.webkitConnection ?? null;
 }
 
+export function detectMeteredConnection(): boolean {
+  const native = readNativeDeviceInfo();
+  if (native !== null) return native.isMetered;
+  const conn = getNavigatorConnection();
+  if (!conn) return false;
+  if (conn.saveData) return true;
+  if (conn.type === 'cellular') return true;
+  if (conn.effectiveType === '2g' || conn.effectiveType === '3g' || conn.effectiveType === 'slow-2g') {
+    return true;
+  }
+  return false;
+}
+
 export function formatAspectRatioLabel(ratio: number): string {
   if (!Number.isFinite(ratio) || ratio <= 0) return '16:9';
   if (ratio >= 2.2) return '21:9';
-  if (ratio >= 1.95) return '19.5:9';
+  if (ratio >= 2.08) return '20:9';
+  if (ratio >= 1.92) return '19.5:9';
   if (ratio >= 1.7) return '16:9';
   if (ratio >= 1.52) return '16:10';
   if (ratio >= 1.25) return '4:3';
+  if (ratio >= 0.92 && ratio <= 1.08) return '1:1';
   return 'Portrait';
 }
 
@@ -160,6 +179,7 @@ export function buildNetworkSpeedProfile(
   saveData = false
 ): NetworkSpeedProfile {
   const safeMbps = Number.isFinite(mbps) && mbps > 0 ? Math.round(mbps * 10) / 10 : 12;
+  const isMetered = saveData || detectMeteredConnection();
 
   if (saveData || safeMbps < 3.5) {
     return {
@@ -170,6 +190,7 @@ export function buildNetworkSpeedProfile(
       recommendedBufferSec: 30,
       abrBandwidthFactor: 0.75,
       effectiveType,
+      isMetered,
       source,
     };
   }
@@ -183,6 +204,7 @@ export function buildNetworkSpeedProfile(
       recommendedBufferSec: 26,
       abrBandwidthFactor: 0.85,
       effectiveType,
+      isMetered,
       source,
     };
   }
@@ -196,6 +218,7 @@ export function buildNetworkSpeedProfile(
       recommendedBufferSec: 20,
       abrBandwidthFactor: 0.9,
       effectiveType,
+      isMetered,
       source,
     };
   }
@@ -208,6 +231,7 @@ export function buildNetworkSpeedProfile(
     recommendedBufferSec: 22,
     abrBandwidthFactor: 0.95,
     effectiveType,
+    isMetered,
     source,
   };
 }
@@ -351,6 +375,7 @@ export function computeAdaptiveStreamDecision(params: {
   autoResolution: boolean;
   autoStreamSpeed: boolean;
   hdrStreaming: boolean;
+  cellularQualityCap?: 'auto' | 'unlimited' | '720p' | '480p';
 }): AdaptiveStreamDecision {
   let targetMaxHeight = 2160;
 
@@ -362,6 +387,17 @@ export function computeAdaptiveStreamDecision(params: {
   }
   if (params.autoStreamSpeed) {
     targetMaxHeight = Math.min(targetMaxHeight, params.network.maxHeightForSpeed);
+  }
+
+  // Enforce Cellular / Metered Data Saver cap when on mobile data
+  if (params.network.isMetered && params.cellularQualityCap && params.cellularQualityCap !== 'unlimited') {
+    if (params.cellularQualityCap === '480p') {
+      targetMaxHeight = Math.min(targetMaxHeight, 480);
+    } else if (params.cellularQualityCap === '720p') {
+      targetMaxHeight = Math.min(targetMaxHeight, 720);
+    } else if (params.cellularQualityCap === 'auto') {
+      targetMaxHeight = Math.min(targetMaxHeight, 720);
+    }
   }
 
   const targetLabel =

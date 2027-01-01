@@ -1,12 +1,15 @@
 import { useState } from 'react';
 import {
   AlertTriangle,
+  Check,
+  Pencil,
   Plus,
   Radio,
   RefreshCw,
   RotateCcw,
   Trash2,
   Tv,
+  X,
 } from 'lucide-react';
 import {
   DEFAULT_EPG_FEEDS,
@@ -16,6 +19,7 @@ import {
 } from '../data/defaultSources';
 import {
   createCustomSource,
+  updateCustomSource,
   type EpgFeedStatus,
   type SourceLoadStatus,
   type SourceRegistryConfig,
@@ -34,6 +38,7 @@ interface SourcesSettingsPanelProps {
   onToggleDefaultSource: (sourceId: string) => void;
   onToggleEpgFeed: (feedId: string) => void;
   onAddCustomSource: (source: CustomPlaylistSource) => void;
+  onUpdateCustomSource: (source: CustomPlaylistSource) => void;
   onToggleCustomSource: (sourceId: string) => void;
   onRemoveCustomSource: (sourceId: string) => void;
   onToggleShowDead: () => void;
@@ -54,12 +59,14 @@ export function SourcesSettingsPanel({
   onToggleDefaultSource,
   onToggleEpgFeed,
   onAddCustomSource,
+  onUpdateCustomSource,
   onToggleCustomSource,
   onRemoveCustomSource,
   onToggleShowDead,
   onResetDeadStreams,
   onRefreshAll,
 }: SourcesSettingsPanelProps) {
+  const [editingSourceId, setEditingSourceId] = useState<string | null>(null);
   const [addMode, setAddMode] = useState<PlaylistSourceKind>('m3u');
   const [customName, setCustomName] = useState('');
   const [customUrl, setCustomUrl] = useState('');
@@ -70,24 +77,53 @@ export function SourcesSettingsPanel({
 
   const deadCount = Object.keys(config.deadStreamUrls).length;
 
+  const resetForm = () => {
+    setEditingSourceId(null);
+    setCustomName('');
+    setCustomUrl('');
+    setXtreamServer('');
+    setXtreamUser('');
+    setXtreamPass('');
+    setFormError(null);
+  };
+
+  const handleStartEdit = (src: CustomPlaylistSource) => {
+    setEditingSourceId(src.id);
+    setAddMode(src.kind);
+    setCustomName(src.name);
+    setCustomUrl(src.kind === 'xtream' ? '' : src.url);
+    setXtreamServer(src.xtreamServer ?? '');
+    setXtreamUser(src.xtreamUsername ?? '');
+    setXtreamPass(src.xtreamPassword ?? '');
+    setFormError(null);
+  };
+
   const handleSubmitCustom = (e: React.FormEvent) => {
     e.preventDefault();
     setFormError(null);
     try {
-      const created = createCustomSource({
+      const payload = {
         name: customName,
         kind: addMode,
-        url: addMode === 'hdhomerun' && !customUrl.trim() ? 'http://hdhomerun.local/lineup.m3u' : customUrl,
+        url:
+          addMode === 'hdhomerun' && !customUrl.trim()
+            ? 'http://hdhomerun.local/lineup.m3u'
+            : customUrl,
         xtreamServer,
         xtreamUsername: xtreamUser,
         xtreamPassword: xtreamPass,
-      });
+      };
+      if (editingSourceId) {
+        const existing = config.customSources.find((s) => s.id === editingSourceId);
+        if (existing) {
+          onUpdateCustomSource(updateCustomSource(existing, payload));
+          resetForm();
+          return;
+        }
+      }
+      const created = createCustomSource(payload);
       onAddCustomSource(created);
-      setCustomName('');
-      setCustomUrl('');
-      setXtreamServer('');
-      setXtreamUser('');
-      setXtreamPass('');
+      resetForm();
     } catch (err) {
       setFormError(err instanceof Error ? err.message : 'Please check your source details.');
     }
@@ -214,7 +250,7 @@ export function SourcesSettingsPanel({
             id="custom-sources-heading"
             className="font-headline text-[22px] font-semibold text-on-surface"
           >
-            Add Custom Source
+            {editingSourceId ? 'Edit Custom Source' : 'Add Custom Source'}
           </h3>
           <p className="font-body text-sm text-on-surface-variant">
             Connect your own M3U/M3U8 URL, Xtream Codes server, or local HDHomeRun network tuner.
@@ -351,13 +387,34 @@ export function SourcesSettingsPanel({
               </span>
             )}
 
-            <button
-              type="submit"
-              className="inline-flex cursor-pointer items-center gap-2 rounded-full bg-primary px-6 py-2.5 font-label text-base font-semibold text-on-primary shadow-lg transition-transform hover:scale-105 focus:outline-none focus-visible:ring-4 focus-visible:ring-primary/50"
-            >
-              <Plus className="h-5 w-5" aria-hidden="true" />
-              <span>Add Source</span>
-            </button>
+            <div className="flex items-center gap-2.5">
+              {editingSourceId && (
+                <button
+                  type="button"
+                  onClick={resetForm}
+                  className="inline-flex cursor-pointer items-center gap-2 rounded-full border border-outline bg-surface-container-low px-5 py-2.5 font-label text-base font-semibold text-on-surface-variant hover:border-primary hover:text-on-surface focus:outline-none focus-visible:ring-2 focus-visible:ring-primary"
+                >
+                  <X className="h-4 w-4" aria-hidden="true" />
+                  <span>Cancel</span>
+                </button>
+              )}
+              <button
+                type="submit"
+                className="inline-flex cursor-pointer items-center gap-2 rounded-full bg-primary px-6 py-2.5 font-label text-base font-semibold text-on-primary shadow-lg transition-transform hover:scale-105 focus:outline-none focus-visible:ring-4 focus-visible:ring-primary/50"
+              >
+                {editingSourceId ? (
+                  <>
+                    <Check className="h-5 w-5" aria-hidden="true" />
+                    <span>Save Changes</span>
+                  </>
+                ) : (
+                  <>
+                    <Plus className="h-5 w-5" aria-hidden="true" />
+                    <span>Add Source</span>
+                  </>
+                )}
+              </button>
+            </div>
           </div>
         </form>
 
@@ -409,7 +466,18 @@ export function SourcesSettingsPanel({
                     </button>
                     <button
                       type="button"
-                      onClick={() => onRemoveCustomSource(src.id)}
+                      onClick={() => handleStartEdit(src)}
+                      aria-label={`Edit ${src.name}`}
+                      className="inline-flex h-10 w-10 cursor-pointer items-center justify-center rounded-full border border-outline bg-surface-container text-on-surface-variant hover:border-primary hover:text-primary focus:outline-none focus-visible:ring-2 focus-visible:ring-primary"
+                    >
+                      <Pencil className="h-4 w-4" aria-hidden="true" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (editingSourceId === src.id) resetForm();
+                        onRemoveCustomSource(src.id);
+                      }}
                       aria-label={`Remove ${src.name}`}
                       className="inline-flex h-10 w-10 cursor-pointer items-center justify-center rounded-full border border-outline bg-surface-container text-on-surface-variant hover:border-live hover:text-live focus:outline-none focus-visible:ring-2 focus-visible:ring-live"
                     >

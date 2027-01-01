@@ -113,6 +113,15 @@ export const DEFAULT_SOURCES_REGISTRY: DefaultPlaylistSource[] = [
     enabledByDefault: true,
   },
   {
+    id: 'iptv-org-movies',
+    name: 'Movies Pack (iptv-org)',
+    providerGroup: 'Category Packs',
+    description: 'Free-to-air cinema, classic films, and 24/7 movie channels.',
+    url: 'https://iptv-org.github.io/iptv/categories/movies.m3u',
+    defaultCategory: 'Movies',
+    enabledByDefault: true,
+  },
+  {
     id: 'iptv-org-documentary',
     name: 'Documentaries Pack (iptv-org)',
     providerGroup: 'Category Packs',

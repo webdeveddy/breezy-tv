@@ -6,8 +6,10 @@ import {
   type LiveChannel,
   type MediaTitle,
 } from '../data/catalog';
+import type { AdaptiveLayoutState } from '../services/windowClassEngine';
 
 interface FavoritesViewProps {
+  layout: AdaptiveLayoutState;
   favoriteIds: string[];
   onRemoveFavorite: (id: string, label: string) => void;
   onRestoreDefaults: () => void;
@@ -30,6 +32,7 @@ interface SavedEntry {
 }
 
 export function FavoritesView({
+  layout,
   favoriteIds,
   onRemoveFavorite,
   onRestoreDefaults,
@@ -137,7 +140,12 @@ export function FavoritesView({
         </section>
       ) : (
         <section aria-label="Saved Items">
-          <div className="grid grid-cols-1 gap-6 sm:grid-cols-2 lg:grid-cols-3">
+          <div
+            className="grid gap-5 sm:gap-6"
+            style={{
+              gridTemplateColumns: `repeat(${Math.max(1, Math.min(layout.cardColumns, 3))}, minmax(0, 1fr))`,
+            }}
+          >
             {visibleEntries.map((entry, idx) => {
               const isFirst = idx === 0;
               return (

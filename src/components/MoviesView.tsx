@@ -1,8 +1,10 @@
 import { useState } from 'react';
 import { Bookmark, BookmarkCheck, Play } from 'lucide-react';
 import { MOVIES_GRID_IDS, getMediaById, type MediaTitle } from '../data/catalog';
+import type { AdaptiveLayoutState } from '../services/windowClassEngine';
 
 interface MoviesViewProps {
+  layout: AdaptiveLayoutState;
   favoriteIds: string[];
   onToggleFavorite: (id: string, label: string) => void;
   onOpenDetail: (id: string) => void;
@@ -12,6 +14,7 @@ interface MoviesViewProps {
 const GENRES = ['All Films', 'Sci-Fi', 'Drama', 'Documentary', 'Adventure'] as const;
 
 export function MoviesView({
+  layout,
   favoriteIds,
   onToggleFavorite,
   onOpenDetail,
@@ -120,7 +123,12 @@ export function MoviesView({
 
       {/* Movies Poster Grid */}
       <section aria-label="Movies Library">
-        <div className="grid grid-cols-2 gap-6 sm:grid-cols-3 lg:grid-cols-6">
+        <div
+          className="grid gap-4 sm:gap-6"
+          style={{
+            gridTemplateColumns: `repeat(${layout.posterColumns}, minmax(0, 1fr))`,
+          }}
+        >
           {filteredMovies.map((movie, idx) => {
             const isFirst = idx === 0;
             const badge = movie.quality.startsWith('4K') ? '4K' : 'HD';

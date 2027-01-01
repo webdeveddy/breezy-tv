@@ -5,6 +5,7 @@ import {
   MEDIA_CATALOG,
   getMediaById,
   getNextEpisode,
+  type CellularQualityCap,
   type Episode,
   type LiveChannel,
   type MediaTitle,
@@ -12,6 +13,8 @@ import {
   type SettingsState,
 } from './data/catalog';
 import type { CustomPlaylistSource } from './data/defaultSources';
+import { useAdaptiveLayout } from './hooks/useAdaptiveLayout';
+import { detectMeteredConnection } from './services/adaptiveDisplayEngine';
 import {
   cacheHomeFeedSnapshot,
   clearAppCaches,
@@ -41,9 +44,17 @@ import {
 } from './components/NavigationRail';
 import { HomeView } from './components/HomeView';
 import { ScreenSkeleton } from './components/ScreenSkeleton';
+import { SplashScreen } from './components/SplashScreen';
+import { BreezyBrandMark } from './components/BreezyBrandLogo';
+import { VoiceSearchModal } from './components/VoiceSearchModal';
 import { ErrorBoundary } from './components/ErrorBoundary';
+import {
+  mapKeyboardEventToFireAction,
+  parseVoiceCommand,
+  type FireRemoteAction,
+} from './services/fireTvRemote';
 import type { NextEpisodeTarget, PlayerSession } from './components/PlayerOverlay';
-import type { SettingsTab } from './components/SettingsView';
+import type { BooleanSettingKey, SettingsTab } from './components/SettingsView';
 
 // Lazy-load secondary screens and HLS video player for fast <2s Fire TV cold start
 const TitleDetailView = lazy(() =>
@@ -174,6 +185,7 @@ function moveSpatialFocus(direction: 'ArrowUp' | 'ArrowDown' | 'ArrowLeft' | 'Ar
 }
 
 export default function App() {
+  const layout = useAdaptiveLayout();
   const [route, setRoute] = useState<NavRoute>('home');
   const [previousRoute, setPreviousRoute] = useState<Exclude<NavRoute, 'detail'>>('home');
   const [settingsTab, setSettingsTab] = useState<SettingsTab>('general');
@@ -185,7 +197,11 @@ export default function App() {
   const [settings, setSettings] = useState<SettingsState>(loadStoredSettings);
   const [watchProgress, setWatchProgress] = useState<WatchProgressMap>(loadWatchProgress);
   const [playerSession, setPlayerSession] = useState<PlayerSession | null>(null);
+  const [pendingCellularSession, setPendingCellularSession] = useState<PlayerSession | null>(null);
   const [toast, setToast] = useState<string | null>(null);
+  const [showSplash, setShowSplash] = useState<boolean>(true);
+  const [voiceModalOpen, setVoiceModalOpen] = useState<boolean>(false);
+  const [searchQuery, setSearchQuery] = useState<string>('');
 
   // Zero-setup DefaultSourcesRegistry & XMLTV EPG state
   const [sourceConfig, setSourceConfig] = useState<SourceRegistryConfig>(loadRegistryConfig);
@@ -395,6 +411,17 @@ export default function App() {
     []
   );
 
+  const startSessionWithCellularGuard = useCallback(
+    (nextSession: PlayerSession) => {
+      if (settings.warnOnMobileData && !layout.isTvMode && detectMeteredConnection()) {
+        setPendingCellularSession(nextSession);
+        return;
+      }
+      setPlayerSession(nextSession);
+    },
+    [layout.isTvMode, settings.warnOnMobileData]
+  );
+
   const handlePlayMedia = useCallback(
     (item: MediaTitle, episode?: Episode) => {
       restoreFocusRef.current = document.activeElement as HTMLElement | null;
@@ -406,7 +433,7 @@ export default function App() {
       const progressKey = getProgressKey(item.id, resolvedEpisode?.id);
       const saved = watchProgress[progressKey] ?? watchProgress[item.id];
 
-      setPlayerSession({
+      startSessionWithCellularGuard({
         mediaId: item.id,
         episodeId: resolvedEpisode?.id,
         title: resolvedEpisode
@@ -423,7 +450,7 @@ export default function App() {
         nextEpisode: buildNextEpisodeTarget(item, resolvedEpisode?.id),
       });
     },
-    [buildNextEpisodeTarget, watchProgress]
+    [buildNextEpisodeTarget, startSessionWithCellularGuard, watchProgress]
   );
 
   const handlePlayNextEpisode = useCallback(
@@ -438,18 +465,21 @@ export default function App() {
     [handlePlayMedia]
   );
 
-  const handleWatchLive = useCallback((channel: LiveChannel) => {
-    restoreFocusRef.current = document.activeElement as HTMLElement | null;
-    setPlayerSession({
-      mediaId: channel.id,
-      title: `${channel.name} · CH ${channel.number}`,
-      subtitle: `${channel.currentShow} (${channel.timeSlot})`,
-      image: channel.previewImage,
-      quality: channel.category === 'Nature & 4K' ? '4K HDR' : '1080p 60fps',
-      sources: channel.streamSources,
-      isLive: true,
-    });
-  }, []);
+  const handleWatchLive = useCallback(
+    (channel: LiveChannel) => {
+      restoreFocusRef.current = document.activeElement as HTMLElement | null;
+      startSessionWithCellularGuard({
+        mediaId: channel.id,
+        title: `${channel.name} · CH ${channel.number}`,
+        subtitle: `${channel.currentShow} (${channel.timeSlot})`,
+        image: channel.previewImage,
+        quality: channel.category === 'Nature & 4K' ? '4K HDR' : '1080p 60fps',
+        sources: channel.streamSources,
+        isLive: true,
+      });
+    },
+    [startSessionWithCellularGuard]
+  );
 
   const handleTuneChannel = useCallback((channel: LiveChannel) => {
     setActiveLiveChannelId(channel.id);
@@ -521,6 +551,21 @@ export default function App() {
     [runSourcesAndEpgSync, showToast]
   );
 
+  const handleUpdateCustomSource = useCallback(
+    (updated: CustomPlaylistSource) => {
+      setSourceConfig((prev) => {
+        const next: SourceRegistryConfig = {
+          ...prev,
+          customSources: prev.customSources.map((s) => (s.id === updated.id ? updated : s)),
+        };
+        void runSourcesAndEpgSync(next, true);
+        return next;
+      });
+      showToast(`Updated ${updated.name}`);
+    },
+    [runSourcesAndEpgSync, showToast]
+  );
+
   const handleToggleCustomSource = useCallback(
     (sourceId: string) => {
       setSourceConfig((prev) => {
@@ -573,63 +618,273 @@ export default function App() {
     });
   }, []);
 
-  const handleToggleSetting = useCallback((key: keyof SettingsState) => {
+  const handleToggleSetting = useCallback((key: BooleanSettingKey) => {
     setSettings((prev) => ({ ...prev, [key]: !prev[key] }));
   }, []);
+
+  const handleSetCellularCap = useCallback(
+    (cap: CellularQualityCap) => {
+      setSettings((prev) => ({ ...prev, cellularQualityCap: cap }));
+      showToast(`Cellular quality cap set to ${cap === 'auto' ? 'Auto' : cap.toUpperCase()}`);
+    },
+    [showToast]
+  );
 
   const handleClearCache = useCallback(() => {
     clearAppCaches();
     showToast('Local media cache cleared');
   }, [showToast]);
 
-  // Global debounced/throttled 10-foot D-pad spatial navigation & predictable Back step-up
-  useEffect(() => {
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (playerSession) return;
+  const handleChannelStep = useCallback(
+    (delta: 1 | -1) => {
+      if (liveChannels.length === 0) return;
+      const currentId = playerSession?.isLive ? playerSession.mediaId : activeLiveChannelId;
+      const idx = liveChannels.findIndex((c) => c.id === currentId);
+      const nextIdx =
+        idx === -1
+          ? 0
+          : (idx + delta + liveChannels.length) % liveChannels.length;
+      const nextCh = liveChannels[nextIdx];
+      setActiveLiveChannelId(nextCh.id);
+      if (playerSession?.isLive) {
+        handleWatchLive(nextCh);
+      } else {
+        showToast(`CH ${nextCh.number} · ${nextCh.name}`);
+      }
+    },
+    [activeLiveChannelId, handleWatchLive, liveChannels, playerSession, showToast]
+  );
 
-      const target = event.target as HTMLElement | null;
-      const isTyping = target?.tagName === 'INPUT' || target?.tagName === 'TEXTAREA';
+  const handleActivateVoiceSearch = useCallback(() => {
+    setVoiceModalOpen(true);
+  }, []);
 
-      if (
-        event.key === 'Escape' ||
-        event.key === 'BrowserBack' ||
-        (event.key === 'Backspace' && !isTyping)
-      ) {
-        if (route === 'detail') {
-          event.preventDefault();
-          handleBackFromDetail();
-          return;
-        }
-        const railFirstBtn = document.querySelector<HTMLElement>(
-          '[data-tv-zone="rail"] nav button'
-        );
-        if (railFirstBtn && !target?.closest('[data-tv-zone="rail"]')) {
-          event.preventDefault();
-          railFirstBtn.focus();
+  const executeVoiceTranscript = useCallback(
+    (transcript: string) => {
+      setVoiceModalOpen(false);
+      const intent = parseVoiceCommand(transcript);
+
+      if (intent.type === 'player_control') {
+        if (playerSession) {
+          window.dispatchEvent(
+            new CustomEvent('breezy-player-voice-command', {
+              detail: { command: intent.command },
+            })
+          );
+          showToast(`Voice: ${transcript}`);
+        } else {
+          showToast(`Voice: "${transcript}" (start a video first)`);
         }
         return;
       }
 
-      if (
-        !isTyping &&
-        (event.key === 'ArrowUp' ||
-          event.key === 'ArrowDown' ||
-          event.key === 'ArrowLeft' ||
-          event.key === 'ArrowRight')
-      ) {
-        event.preventDefault();
+      if (intent.type === 'navigate') {
+        if (playerSession) setPlayerSession(null);
+        if (intent.route === 'settings' && intent.settingsTab) {
+          setSettingsTab(intent.settingsTab);
+        }
+        setPreviousRoute(intent.route);
+        setRoute(intent.route);
+        window.scrollTo({ top: 0, behavior: 'smooth' });
+        showToast(`Voice: Opened ${intent.route === 'live' ? 'Live TV' : intent.route}`);
+        return;
+      }
+
+      if (intent.type === 'play_query') {
+        const needle = intent.query.toLowerCase();
+        const matchedMedia = MEDIA_CATALOG.find(
+          (m) =>
+            m.title.toLowerCase().includes(needle) ||
+            m.genre.toLowerCase().includes(needle) ||
+            m.subGenreLabel.toLowerCase().includes(needle)
+        );
+        if (matchedMedia) {
+          handlePlayMedia(matchedMedia);
+          showToast(`Playing ${matchedMedia.title}`);
+          return;
+        }
+        const matchedChannel = liveChannels.find(
+          (ch) =>
+            ch.name.toLowerCase().includes(needle) ||
+            ch.category.toLowerCase().includes(needle) ||
+            ch.currentShow.toLowerCase().includes(needle)
+        );
+        if (matchedChannel) {
+          setActiveLiveChannelId(matchedChannel.id);
+          handleWatchLive(matchedChannel);
+          showToast(`Watching ${matchedChannel.name}`);
+          return;
+        }
+        // No direct match — jump to Search with spoken query
+        if (playerSession) setPlayerSession(null);
+        setSearchQuery(intent.query);
+        setPreviousRoute('search');
+        setRoute('search');
+        showToast(`Searching for "${intent.query}"`);
+        return;
+      }
+
+      // General voice search query
+      if (playerSession) setPlayerSession(null);
+      setSearchQuery(intent.query);
+      setPreviousRoute('search');
+      setRoute('search');
+      showToast(`Voice Search: "${intent.query}"`);
+    },
+    [handlePlayMedia, handleWatchLive, liveChannels, playerSession, showToast]
+  );
+
+  // Listen for direct Alexa / Fire OS Search Intents delivered from native MainActivity
+  useEffect(() => {
+    const onDirectAlexaIntent = (evt: Event) => {
+      if (voiceModalOpen) return; // VoiceSearchModal handles it when open
+      const detail = (evt as CustomEvent<{ query?: string; autoPlay?: boolean }>).detail;
+      if (!detail?.query) return;
+      const phrase = detail.autoPlay ? `Play ${detail.query}` : detail.query;
+      executeVoiceTranscript(phrase);
+    };
+    window.addEventListener('breezy-voice-result', onDirectAlexaIntent);
+    return () => window.removeEventListener('breezy-voice-result', onDirectAlexaIntent);
+  }, [executeVoiceTranscript, voiceModalOpen]);
+
+  // Global Fire TV Remote Mapping (D-Pad, Back, Menu, Guide, Play/Pause, CH+/CH-, Alexa Voice)
+  useEffect(() => {
+    const dispatchGlobalAction = (action: FireRemoteAction, isRepeat = false) => {
+      if (voiceModalOpen) return;
+
+      if (action === 'VOICE_SEARCH') {
+        handleActivateVoiceSearch();
+        return;
+      }
+
+      if (playerSession) return;
+
+      if (action === 'GUIDE') {
+        handleNavigate('live');
+        showToast('Live TV Guide');
+        return;
+      }
+
+      if (action === 'MENU') {
+        setSettingsTab(route === 'live' ? 'sources' : 'general');
+        setPreviousRoute('settings');
+        setRoute('settings');
+        window.scrollTo({ top: 0, behavior: 'smooth' });
+        showToast('Opened Settings');
+        return;
+      }
+
+      if (action === 'HOME') {
+        handleNavigate('home');
+        return;
+      }
+
+      if (action === 'CHANNEL_UP') {
+        handleChannelStep(1);
+        return;
+      }
+
+      if (action === 'CHANNEL_DOWN') {
+        handleChannelStep(-1);
+        return;
+      }
+
+      if (action === 'PLAY_PAUSE' || action === 'PLAY') {
+        const active = document.activeElement as HTMLElement | null;
+        if (active && active.tagName === 'BUTTON' && !active.closest('[data-tv-zone="rail"]')) {
+          active.click();
+          return;
+        }
+        if (route === 'live') {
+          const ch = liveChannels.find((c) => c.id === activeLiveChannelId) ?? liveChannels[0];
+          if (ch) handleWatchLive(ch);
+          return;
+        }
+        const featured = getMediaById(selectedTitleId) ?? MEDIA_CATALOG[0];
+        if (featured) handlePlayMedia(featured);
+        return;
+      }
+
+      if (action === 'SELECT') {
+        const active = document.activeElement as HTMLElement | null;
+        if (active && (active.tagName === 'BUTTON' || active.tagName === 'A')) {
+          active.click();
+        }
+        return;
+      }
+
+      if (action === 'BACK') {
+        if (route === 'detail') {
+          handleBackFromDetail();
+          return;
+        }
+        const target = document.activeElement as HTMLElement | null;
+        const railFirstBtn = document.querySelector<HTMLElement>(
+          '[data-tv-zone="rail"] nav button'
+        );
+        if (railFirstBtn && !target?.closest('[data-tv-zone="rail"]')) {
+          railFirstBtn.focus();
+        } else if (route !== 'home') {
+          handleNavigate('home');
+        }
+        return;
+      }
+
+      if (action === 'UP' || action === 'DOWN' || action === 'LEFT' || action === 'RIGHT') {
         const now = performance.now();
-        if (event.repeat && now - lastDpadMoveRef.current < DPAD_HOLD_THROTTLE_MS) {
+        if (isRepeat && now - lastDpadMoveRef.current < DPAD_HOLD_THROTTLE_MS) {
           return;
         }
         lastDpadMoveRef.current = now;
-        moveSpatialFocus(event.key);
+        const dirMap = {
+          UP: 'ArrowUp',
+          DOWN: 'ArrowDown',
+          LEFT: 'ArrowLeft',
+          RIGHT: 'ArrowRight',
+        } as const;
+        moveSpatialFocus(dirMap[action]);
       }
     };
 
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (voiceModalOpen) return;
+      const target = event.target as HTMLElement | null;
+      const isTyping = target?.tagName === 'INPUT' || target?.tagName === 'TEXTAREA';
+      const action = mapKeyboardEventToFireAction(event, isTyping);
+      if (!action) return;
+
+      if (playerSession && action !== 'VOICE_SEARCH') return;
+
+      event.preventDefault();
+      dispatchGlobalAction(action, event.repeat);
+    };
+
+    const onNativeRemoteKey = (evt: Event) => {
+      const action = (evt as CustomEvent<{ action?: FireRemoteAction }>).detail?.action;
+      if (action) dispatchGlobalAction(action, false);
+    };
+
     window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [playerSession, route, handleBackFromDetail]);
+    window.addEventListener('breezy-remote-key', onNativeRemoteKey);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('breezy-remote-key', onNativeRemoteKey);
+    };
+  }, [
+    activeLiveChannelId,
+    handleActivateVoiceSearch,
+    handleBackFromDetail,
+    handleChannelStep,
+    handleNavigate,
+    handlePlayMedia,
+    handleWatchLive,
+    liveChannels,
+    playerSession,
+    route,
+    selectedTitleId,
+    showToast,
+    voiceModalOpen,
+  ]);
 
   const activeDetailTitle = getMediaById(selectedTitleId) ?? getMediaById('solaris-drift')!;
 
@@ -641,10 +896,11 @@ export default function App() {
         : null;
 
   return (
-    <div className="relative min-h-screen w-full overflow-x-hidden bg-surface text-on-surface">
+    <div className="safe-edge-root relative min-h-screen w-full overflow-x-hidden bg-surface text-on-surface">
+      {showSplash && <SplashScreen onDismiss={() => setShowSplash(false)} />}
       {/* Full-Bleed Upper Widescreen Backdrop (Home & Title Detail) */}
       {backdropUrl && (
-        <div className="pointer-events-none absolute inset-x-0 top-0 h-[460px] select-none sm:h-[520px] lg:h-[600px]">
+        <div className="pointer-events-none absolute inset-x-0 top-0 h-[420px] select-none sm:h-[520px] lg:h-[600px]">
           <img
             src={backdropUrl}
             alt=""
@@ -661,17 +917,20 @@ export default function App() {
 
       <div className="ambient-bleed pointer-events-none absolute inset-0" />
 
-      {/* 5% Overscan Safe Margin TV Container */}
+      {/* Universal Adaptive Shell: 5% TV Overscan when isTvMode, Edge-to-Edge Window-Class layout on Mobile/Foldables/Tablets */}
       <div
-        className={`relative z-10 flex min-h-screen flex-col gap-6 px-5 py-5 pb-24 lg:flex-row lg:gap-10 ${
-          settings.overscanSafe
-            ? 'lg:px-16 lg:py-10 xl:px-24 xl:py-[54px]'
-            : 'lg:px-8 lg:py-6'
+        className={`relative z-10 flex min-h-screen ${
+          layout.useBottomNav
+            ? 'flex-col gap-5 px-4 pt-3 pb-28'
+            : layout.isTvMode && settings.overscanSafe
+              ? 'flex-row gap-10 px-16 py-10 xl:px-24 xl:py-[54px]'
+              : 'flex-row gap-6 px-5 py-5 md:gap-8 md:px-7 md:py-6'
         }`}
       >
-        <MobileTopBar onNavigate={handleNavigate} />
+        <MobileTopBar layout={layout} onNavigate={handleNavigate} />
 
         <NavigationRail
+          layout={layout}
           activeRoute={route}
           pinned={railPinned}
           onTogglePin={() => setRailPinned((p) => !p)}
@@ -683,6 +942,7 @@ export default function App() {
             <Suspense fallback={<ScreenSkeleton />}>
               {route === 'home' && (
                 <HomeView
+                  layout={layout}
                   favoriteIds={favoriteIds}
                   watchProgress={watchProgress}
                   onToggleFavorite={handleToggleFavorite}
@@ -709,6 +969,7 @@ export default function App() {
 
               {route === 'live' && (
                 <LiveTvView
+                  layout={layout}
                   channels={liveChannels}
                   initialChannelId={activeLiveChannelId}
                   isSyncingPlaylists={isSyncingPlaylists}
@@ -722,6 +983,7 @@ export default function App() {
 
               {route === 'movies' && (
                 <MoviesView
+                  layout={layout}
                   favoriteIds={favoriteIds}
                   onToggleFavorite={handleToggleFavorite}
                   onOpenDetail={handleOpenDetail}
@@ -731,6 +993,7 @@ export default function App() {
 
               {route === 'series' && (
                 <SeriesView
+                  layout={layout}
                   onOpenDetail={handleOpenDetail}
                   onPlayMedia={(item) => handlePlayMedia(item)}
                 />
@@ -738,6 +1001,7 @@ export default function App() {
 
               {route === 'favorites' && (
                 <FavoritesView
+                  layout={layout}
                   favoriteIds={favoriteIds}
                   onRemoveFavorite={handleRemoveFavorite}
                   onRestoreDefaults={() => {
@@ -752,7 +1016,11 @@ export default function App() {
 
               {route === 'search' && (
                 <SearchView
+                  layout={layout}
                   liveChannels={liveChannels}
+                  query={searchQuery}
+                  onQueryChange={setSearchQuery}
+                  onActivateVoiceSearch={handleActivateVoiceSearch}
                   onOpenDetail={handleOpenDetail}
                   onTuneChannel={handleTuneChannel}
                 />
@@ -760,6 +1028,7 @@ export default function App() {
 
               {route === 'settings' && (
                 <SettingsView
+                  layout={layout}
                   initialTab={settingsTab}
                   settings={settings}
                   sourceConfig={sourceConfig}
@@ -772,19 +1041,22 @@ export default function App() {
                   hiddenDeadCount={hiddenDeadCount}
                   duplicateMergedCount={duplicateMergedCount}
                   onToggleSetting={handleToggleSetting}
+                  onSetCellularCap={handleSetCellularCap}
                   onToggleDefaultSource={handleToggleDefaultSource}
                   onToggleEpgFeed={handleToggleEpgFeed}
                   onAddCustomSource={handleAddCustomSource}
+                  onUpdateCustomSource={handleUpdateCustomSource}
                   onToggleCustomSource={handleToggleCustomSource}
                   onRemoveCustomSource={handleRemoveCustomSource}
                   onToggleShowDead={handleToggleShowDead}
                   onResetDeadStreams={handleResetDeadStreams}
                   onRefreshAllSources={handleRefreshAllSources}
+                  onTestVoiceSearch={handleActivateVoiceSearch}
                   onUpdateCommitted={(msg) => showToast(msg)}
                   onClearCache={handleClearCache}
                   onSignOut={() => {
                     handleNavigate('home');
-                    showToast('Signed out of Living Room TV');
+                    showToast('Signed out of Breezy TV');
                   }}
                 />
               )}
@@ -793,26 +1065,110 @@ export default function App() {
         </main>
       </div>
 
-      <MobileBottomNav activeRoute={route} onNavigate={handleNavigate} />
+      <MobileBottomNav layout={layout} activeRoute={route} onNavigate={handleNavigate} />
 
-      {/* 10-Foot Low-Latency Adaptive HLS Video Player */}
+      {/* Mobile Data Cellular Streaming Confirmation Modal */}
+      {pendingCellularSession && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="cellular-warn-title"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-5 backdrop-blur-md"
+        >
+          <div className="flex w-full max-w-md flex-col gap-4 rounded-2xl border border-primary/50 bg-surface-container p-6 shadow-2xl">
+            <h2 id="cellular-warn-title" className="font-headline text-xl font-bold text-on-surface">
+              Streaming on Mobile Data
+            </h2>
+            <p className="font-body text-sm leading-relaxed text-on-surface-variant">
+              You are currently on a metered cellular connection. Continue playing{' '}
+              <strong className="text-on-surface">{pendingCellularSession.title}</strong>? Your
+              Cellular Data Saver cap is set to{' '}
+              <strong className="text-primary">
+                {settings.cellularQualityCap === 'auto'
+                  ? 'Auto'
+                  : settings.cellularQualityCap.toUpperCase()}
+              </strong>
+              .
+            </p>
+            <div className="flex flex-col gap-2.5 pt-1">
+              <button
+                type="button"
+                onClick={() => {
+                  const s = pendingCellularSession;
+                  setPendingCellularSession(null);
+                  setPlayerSession(s);
+                }}
+                className="min-h-[48px] w-full cursor-pointer rounded-full bg-primary px-5 py-2.5 font-label text-base font-semibold text-on-primary shadow-lg focus:outline-none focus-visible:ring-4 focus-visible:ring-primary/50"
+              >
+                Continue Playing
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const s = pendingCellularSession;
+                  setSettings((prev) => ({ ...prev, warnOnMobileData: false }));
+                  setPendingCellularSession(null);
+                  setPlayerSession(s);
+                }}
+                className="min-h-[48px] w-full cursor-pointer rounded-full border border-outline bg-surface-container-low px-5 py-2.5 font-label text-sm font-semibold text-on-surface hover:border-primary focus:outline-none focus-visible:ring-2 focus-visible:ring-primary"
+              >
+                Always Allow on Cellular
+              </button>
+              <button
+                type="button"
+                onClick={() => setPendingCellularSession(null)}
+                className="min-h-[44px] w-full cursor-pointer rounded-full px-5 py-2 font-label text-sm font-semibold text-on-surface-variant hover:text-on-surface"
+              >
+                Cancel
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Universal Adaptive HLS Video Player (TV 10-Foot, Mobile Gestures, PiP & Foldable Tabletop) */}
       {playerSession && (
         <Suspense
           fallback={
-            <div className="fixed inset-0 z-50 flex items-center justify-center bg-black">
-              <div className="h-14 w-14 animate-spin rounded-full border-4 border-surface-container-high border-t-primary" />
+            <div className="fixed inset-0 z-50 flex flex-col items-center justify-center gap-4 bg-[#0B0D12]">
+              <div className="relative flex h-20 w-20 items-center justify-center">
+                <div className="absolute inset-0 animate-spin rounded-full border-4 border-surface-container-high border-t-[#00D4FF] border-r-[#00FFB2]" />
+                <BreezyBrandMark size="sm" glow={false} className="border-none bg-transparent shadow-none" />
+              </div>
+              <span className="font-body text-sm font-medium text-on-surface-variant">
+                Opening stream player...
+              </span>
             </div>
           }
         >
           <PlayerOverlay
+            layout={layout}
             session={playerSession}
             settings={settings}
+            liveChannels={liveChannels}
+            onSelectChannel={handleWatchLive}
             onSaveProgress={handleSaveProgress}
             onPlayNextEpisode={handlePlayNextEpisode}
             onStreamDead={handleStreamDead}
+            onChannelStep={handleChannelStep}
+            onActivateVoiceSearch={handleActivateVoiceSearch}
             onClose={handleClosePlayer}
           />
         </Suspense>
+      )}
+
+      {/* Fire TV Alexa & Voice Remote Overlay */}
+      {voiceModalOpen && (
+        <VoiceSearchModal
+          voiceMicEnabled={settings.voiceMic}
+          onResult={executeVoiceTranscript}
+          onOpenSettings={() => {
+            setSettingsTab('general');
+            setPreviousRoute('settings');
+            setRoute('settings');
+          }}
+          onClose={() => setVoiceModalOpen(false)}
+        />
       )}
 
       {/* Subtle Toast Feedback */}
@@ -820,7 +1176,9 @@ export default function App() {
         <div
           role="status"
           aria-live="polite"
-          className="fixed right-6 bottom-24 z-50 rounded-full border border-primary/60 bg-surface-container/95 px-6 py-3 font-label text-base font-semibold text-on-surface shadow-2xl backdrop-blur-xl lg:right-12 lg:bottom-10"
+          className={`fixed right-5 z-50 rounded-full border border-primary/60 bg-surface-container/95 px-5 py-2.5 font-label text-sm font-semibold text-on-surface shadow-2xl backdrop-blur-xl sm:right-10 sm:text-base ${
+            layout.useBottomNav ? 'bottom-24' : 'bottom-8'
+          }`}
         >
           {toast}
         </div>
